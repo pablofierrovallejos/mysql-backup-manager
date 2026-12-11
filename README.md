@@ -13,6 +13,7 @@ Solución containerizada en Docker para realizar backups automáticos de bases d
 - ✅ **Ejecución diaria a las 23:30 horas**
 - ✅ **Contenedor portable para despliegue en cualquier máquina remota**
 - ✅ **Persistencia de backups mediante volúmenes Docker**
+- ✅ **Login web simple configurable por .env para proteger el monitor**
 
 ## 🔧 Requisitos Previos
 
@@ -25,13 +26,62 @@ Solución containerizada en Docker para realizar backups automáticos de bases d
 2. **Docker Compose** (incluido en Docker Desktop)
    - Verificar instalación: `docker-compose --version`
 
+## 📂 Backup de archivos entre hosts
+
+El botón **Backup archivos** del monitor permite crear tareas que copian o mueven archivos:
+
+- **Hosts**: `Local (contenedor)` o servidores remotos por **SSH/SFTP** (host, puerto, usuario y contraseña). Con SSH no hace falta montar volúmenes.
+- **Tareas**: origen (host + ruta o patrón glob, p. ej. `/home/pablo/recordings/2026-*`) → destino (host + carpeta).
+  - **Variable de fecha** en el origen: `{fecha_hoy-30}` = hoy menos 30 días en formato `YYYYMMDD` (se recalcula en cada ejecución). Con otro formato: `{fecha_hoy-30:YYYY-MM-DD}`. La opción *Incluir también fechas anteriores* procesa además las fechas previas que hayan quedado pendientes.
+  - **Copiar**: incremental, solo transfiere archivos nuevos o modificados.
+  - **Mover**: copia, verifica el tamaño y recién entonces elimina cada archivo del origen.
+  - **Antigüedad mínima**: omite elementos modificados en las últimas N horas (útil si aún se están escribiendo).
+  - **Programación**: ejecución diaria a una hora fija, además de la ejecución manual con selección de elementos.
+- La configuración se guarda en `/app/data`, que debe montarse como volumen (`./data:/app/data` en `docker-compose.yml`) para no perderla al recrear el contenedor. Las contraseñas SSH quedan en `data/file_backup_hosts.json` (permisos 600) y nunca se envían al navegador.
+
+## ⚠️ Importante: Montajes de Red Opcionales
+
+El contenedor está configurado para iniciar **incluso si las rutas de red no están disponibles**. Los montajes de volumen para grabaciones (`/home/pablo/recordings` y `/mnt/recordings`) están comentados por defecto en `docker-compose.yml`.
+
+### Si quieres usar rutas locales del host con "Local (contenedor)":
+
+1. **Ejecuta el script de inicialización del host:**
+   ```bash
+   sudo bash init-host-directories.sh
+   ```
+
+2. **Descomenta las líneas en docker-compose.yml:**
+   ```yaml
+   volumes:
+     - ./backups:/app/backups
+     - ./logs:/app/logs_host
+     - /home/pablo/recordings:/home/pablo/recordings  # Descomenta esta línea
+     - /mnt/recordings:/mnt/recordings                # Descomenta esta línea
+   ```
+
+3. **Reinicia el contenedor:**
+   ```bash
+   sudo docker-compose down
+   sudo docker-compose up -d
+   ```
+
+Si no necesitas esta funcionalidad, el contenedor funcionará perfectamente solo con los backups de base de datos.
+
 ## 📦 Instalación y Despliegue
 
 ### Opción 1: Usando Docker Compose (Recomendado)
 
 1. Clonar o copiar este proyecto en tu máquina (local o remota)
 
-2. Ajustar configuración en `docker-compose.yml` si es necesario:
+2. Crear `.env` a partir de `.env.example` y ajustar credenciales si quieres proteger el monitor web:
+   ```env
+   WEB_LOGIN_ENABLED=true
+   WEB_LOGIN_USERNAME=admin
+   WEB_LOGIN_PASSWORD=cambia-esta-clave
+   WEB_SECRET_KEY=cambia-esta-clave-larga-y-unica
+   ```
+
+3. Ajustar configuración en `docker-compose.yml` si es necesario:
    ```yaml
    environment:
      - TZ=America/Mexico_City  # Zona horaria
@@ -40,7 +90,7 @@ Solución containerizada en Docker para realizar backups automáticos de bases d
      # ... otros parámetros
    ```
 
-3. Construir y ejecutar el contenedor:
+4. Construir y ejecutar el contenedor:
    ```bash
    docker-compose up -d
    ```
@@ -59,7 +109,7 @@ Solución containerizada en Docker para realizar backups automáticos de bases d
      --restart unless-stopped \
      -v ./backups:/app/backups \
      -v ./backup_mysql.log:/app/backup_mysql.log \
-     -e TZ=America/Mexico_City \
+     -e TZ=America/Santiago \
      mysql-backup:latest
    ```
 
@@ -90,6 +140,24 @@ environment:
   - DB_PASSWORD=sasa
   - RETENTION_DAYS=30
 ```
+
+### Proteger la interfaz web con login
+
+Define estas variables en `.env` para exigir usuario y contraseña en todo el monitor web y sus APIs:
+
+```env
+WEB_LOGIN_ENABLED=true
+WEB_LOGIN_USERNAME=admin
+WEB_LOGIN_PASSWORD=cambia-esta-clave
+WEB_SECRET_KEY=cambia-esta-clave-larga-y-unica
+```
+
+- `WEB_LOGIN_ENABLED`: activa o desactiva el login.
+- `WEB_LOGIN_USERNAME`: usuario permitido.
+- `WEB_LOGIN_PASSWORD`: contraseña permitida.
+- `WEB_SECRET_KEY`: clave de sesión de Flask. Debe ser larga y única.
+
+El endpoint `/health` permanece público para no romper health checks externos.
 
 **Opción 2: Editar directamente `backup_mysql.py`**
 ```python

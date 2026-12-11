@@ -2,7 +2,7 @@
   "databases": [
     {
       "name": "MySQL Producción (Cloud)",
-      "host": "35.209.63.29",
+      "host": "34.176.99.217",
       "port": 9090,
       "user": "root",
       "password": "sasa",
@@ -10,7 +10,7 @@
     },
     {
       "name": "MySQL Local (Desarrollo)",
-      "host": "192.168.2.91",
+      "host": "192.168.2.93",
       "port": 3306,
       "user": "root",
       "password": "sasa",

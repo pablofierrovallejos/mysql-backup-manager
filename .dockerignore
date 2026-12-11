@@ -37,6 +37,9 @@ ENV/
 # Documentación innecesaria en build
 .env.example
 
+# Datos locales del backup de archivos
+data/
+
 # Archivos del sistema
 .DS_Store
 Thumbs.db

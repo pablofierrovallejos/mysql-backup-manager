@@ -23,20 +23,26 @@ echo "✓ mysqldump: $(mysqldump --version | head -1)"
 echo "✓ Python: $(python --version)"
 echo ""
 
-# Crear directorio de backups
+# Crear directorio de backups y archivos de log
 mkdir -p /app/backups
+touch /app/backup_mysql.log /app/flask.log /app/scheduler.log
 
 echo "Configuración:"
 echo "- Directorio de backups: /app/backups"
-echo "- Programación: Todos los días a las 23:30"
+echo "- Programación: configurada dinámicamente (por defecto 23:30)"
 echo "- Monitor Web: http://<host>:5000"
 echo ""
 
 # Iniciar Flask en background
+# Usar 'tee' para enviar los logs tanto a docker logs (stdout) como al archivo
 echo "Iniciando monitor web Flask..."
-python /app/web_monitor.py > /app/flask.log 2>&1 &
+PYTHONUNBUFFERED=1 python -u /app/web_monitor.py 2>&1 | tee -a /app/flask.log &
+FLASK_PID=$!
+echo "✓ Flask iniciado (PID $FLASK_PID)"
+echo ""
 
-# Iniciar scheduler en foreground con logs
+# Iniciar scheduler en foreground con logs visibles en docker logs
 echo "Iniciando scheduler de backups..."
 echo "=========================================="
-python /app/scheduler.py
+export PYTHONUNBUFFERED=1
+exec python -u /app/scheduler.py

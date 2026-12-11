@@ -3,807 +3,240 @@
 Aplicación Flask para monitorear el estado de los backups de MySQL
 """
 
-from flask import Flask, render_template_string, jsonify, request
+from flask import Flask, render_template, jsonify, request, redirect, session, url_for
+import hmac
 import os
 import json
+import logging
+import sys
 from pathlib import Path
 from datetime import datetime
 import subprocess
 import gzip
+import threading
+import shutil
+from urllib.parse import urljoin, urlparse
+
+from file_backup import (bp as file_backup_bp, start_scheduler as start_file_backup_scheduler,
+                         DATA_DIR as FILE_BACKUP_DATA_DIR)
+import run_history
+
+# Configuración de logging para que los mensajes aparezcan en los logs del contenedor
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent
+ENV_FILE = BASE_DIR / '.env'
+
+
+def load_env_file(env_path):
+    """Cargar variables simples KEY=VALUE desde un archivo .env local."""
+    if not env_path.exists():
+        return
+
+    try:
+        with open(env_path, 'r', encoding='utf-8') as env_handle:
+            for raw_line in env_handle:
+                line = raw_line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+
+                key, value = line.split('=', 1)
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if key:
+                    os.environ.setdefault(key, value)
+    except Exception as exc:
+        logger.warning("No se pudo cargar %s: %s", env_path, exc)
+
+
+def env_flag(name, default=False):
+    """Interpretar valores booleanos desde variables de entorno."""
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default
+    return raw_value.strip().lower() in {'1', 'true', 'yes', 'on'}
+
+
+load_env_file(ENV_FILE)
 
 app = Flask(__name__)
+app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0  # sin caché en archivos estáticos
+app.register_blueprint(file_backup_bp)  # /api/file-backup/* (backup de archivos entre hosts)
+app.secret_key = (
+    os.getenv('WEB_SECRET_KEY')
+    or os.getenv('FLASK_SECRET_KEY')
+    or 'change-this-web-secret-key'
+)
+
+LOGIN_USERNAME = os.getenv('WEB_LOGIN_USERNAME', '').strip()
+LOGIN_PASSWORD = os.getenv('WEB_LOGIN_PASSWORD', '')
+LOGIN_CONFIGURED = bool(LOGIN_USERNAME and LOGIN_PASSWORD)
+LOGIN_REQUESTED = env_flag('WEB_LOGIN_ENABLED', LOGIN_CONFIGURED)
+LOGIN_ENABLED = LOGIN_REQUESTED and LOGIN_CONFIGURED
+
+if LOGIN_REQUESTED and not LOGIN_CONFIGURED:
+    logger.warning(
+        "WEB_LOGIN_ENABLED=true pero faltan WEB_LOGIN_USERNAME/WEB_LOGIN_PASSWORD. "
+        "Se deja el monitor sin login."
+    )
+elif LOGIN_ENABLED:
+    logger.info("Login web habilitado para el usuario '%s'", LOGIN_USERNAME)
+    if app.secret_key == 'change-this-web-secret-key':
+        logger.warning(
+            "WEB_SECRET_KEY no configurada; se usa una clave por defecto insegura. "
+            "Configura WEB_SECRET_KEY en .env."
+        )
 
 BACKUP_DIR = Path('/app/backups')
 LOG_FILE = Path('/app/backup_mysql.log')
-STATUS_FILE = Path('/app/backup_status.json')
+STATUS_FILE = FILE_BACKUP_DATA_DIR / 'backup_status.json'      # volumen persistente
+LEGACY_STATUS_FILE = Path('/app/backup_status.json')           # ubicación anterior
+SYSTEM_LOG_FILES = {                                            # visor de logs del sistema
+    'backup_mysql.log': Path('/app/backup_mysql.log'),
+    'scheduler.log': Path('/app/scheduler.log'),
+    'flask.log': Path('/app/flask.log'),
+}
+# La configuración vive en el volumen persistente (APP_DATA_DIR) para no perderse al
+# recrear el contenedor; si solo existe en la ubicación anterior se migra una vez.
+BACKUP_CONFIG_FILE = FILE_BACKUP_DATA_DIR / 'backup_config.json'
+LEGACY_BACKUP_CONFIG_FILE = Path('/app/backup_config.json')
+if not BACKUP_CONFIG_FILE.exists() and LEGACY_BACKUP_CONFIG_FILE.exists():
+    try:
+        BACKUP_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(LEGACY_BACKUP_CONFIG_FILE, BACKUP_CONFIG_FILE)
+        logger.info("Configuración de respaldo migrada a %s", BACKUP_CONFIG_FILE)
+    except OSError as e:
+        logger.warning("No se pudo migrar la configuración a %s (%s); se usa %s",
+                       BACKUP_CONFIG_FILE, e, LEGACY_BACKUP_CONFIG_FILE)
+        BACKUP_CONFIG_FILE = LEGACY_BACKUP_CONFIG_FILE
 
-# Template HTML
-HTML_TEMPLATE = """
-<!DOCTYPE html>
-<html lang="es">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Estado de Backups MySQL</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body {
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            min-height: 100vh;
-            padding: 20px;
-        }
-        .container {
-            max-width: 1200px;
-            margin: 0 auto;
-            background: white;
-            border-radius: 15px;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.3);
-            overflow: hidden;
-        }
-        .header {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            padding: 30px;
-            text-align: center;
-        }
-        .header h1 {
-            font-size: 2.5em;
-            margin-bottom: 10px;
-        }
-        .header p {
-            font-size: 1.1em;
-            opacity: 0.9;
-        }
-        .stats {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-            gap: 20px;
-            padding: 30px;
-            background: #f8f9fa;
-        }
-        .stat-card {
-            background: white;
-            padding: 25px;
-            border-radius: 10px;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
-            text-align: center;
-            transition: transform 0.3s;
-        }
-        .stat-card:hover {
-            transform: translateY(-5px);
-        }
-        .stat-card h3 {
-            color: #666;
-            font-size: 0.9em;
-            text-transform: uppercase;
-            margin-bottom: 10px;
-        }
-        .stat-card .value {
-            font-size: 2.5em;
-            font-weight: bold;
-            color: #667eea;
-        }
-        .stat-card.success .value { color: #28a745; }
-        .stat-card.error .value { color: #dc3545; }
-        .stat-card.warning .value { color: #ffc107; }
-        .backups-list {
-            padding: 30px;
-        }
-        .backups-list h2 {
-            color: #333;
-            margin-bottom: 20px;
-            font-size: 1.8em;
-        }
-        table {
-            width: 100%;
-            border-collapse: collapse;
-            background: white;
-            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
-            border-radius: 10px;
-            overflow: hidden;
-        }
-        thead {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-        }
-        th, td {
-            padding: 15px;
-            text-align: left;
-        }
-        tbody tr:nth-child(even) {
-            background: #f8f9fa;
-        }
-        tbody tr:hover {
-            background: #e9ecef;
-        }
-        .status-badge {
-            padding: 5px 15px;
-            border-radius: 20px;
-            font-size: 0.85em;
-            font-weight: bold;
-        }
-        .status-success {
-            background: #d4edda;
-            color: #155724;
-        }
-        .status-error {
-            background: #f8d7da;
-            color: #721c24;
-        }
-        .btn-delete {
-            background: none;
-            border: none;
-            color: #dc3545;
-            cursor: pointer;
-            font-size: 1.3em;
-            padding: 5px 10px;
-            transition: transform 0.2s, color 0.2s;
-            border-radius: 5px;
-        }
-        .btn-delete:hover {
-            transform: scale(1.2);
-            color: #c82333;
-            background: #f8d7da;
-        }
-        .btn-delete:active {
-            transform: scale(0.95);
-        }
-        .btn-restore {
-            background: none;
-            border: none;
-            color: #17a2b8;
-            cursor: pointer;
-            font-size: 1.3em;
-            padding: 5px 10px;
-            transition: transform 0.2s, color 0.2s;
-            border-radius: 5px;
-            margin-left: 5px;
-        }
-        .btn-restore:hover {
-            transform: scale(1.2);
-            color: #138496;
-            background: #d1ecf1;
-        }
-        .btn-restore:active {
-            transform: scale(0.95);
-        }
-        .modal {
-            display: none;
-            position: fixed;
-            z-index: 1000;
-            left: 0;
-            top: 0;
-            width: 100%;
-            height: 100%;
-            overflow: auto;
-            background-color: rgba(0,0,0,0.5);
-            animation: fadeIn 0.3s;
-        }
-        .modal.show {
-            display: block;
-        }
-        .modal-content {
-            background-color: #fefefe;
-            margin: 5% auto;
-            padding: 0;
-            border-radius: 15px;
-            width: 90%;
-            max-width: 600px;
-            box-shadow: 0 10px 40px rgba(0,0,0,0.4);
-            animation: slideDown 0.3s;
-        }
-        .modal-header {
-            background: linear-gradient(135deg, #17a2b8 0%, #138496 100%);
-            color: white;
-            padding: 20px;
-            border-radius: 15px 15px 0 0;
-        }
-        .modal-header h2 {
-            margin: 0;
-            font-size: 1.5em;
-        }
-        .modal-body {
-            padding: 30px;
-        }
-        .modal-footer {
-            padding: 20px;
-            text-align: right;
-            border-top: 1px solid #dee2e6;
-        }
-        .close {
-            color: white;
-            float: right;
-            font-size: 28px;
-            font-weight: bold;
-            cursor: pointer;
-            line-height: 20px;
-        }
-        .close:hover {
-            opacity: 0.7;
-        }
-        .form-group {
-            margin-bottom: 20px;
-        }
-        .form-group label {
-            display: block;
-            margin-bottom: 8px;
-            font-weight: bold;
-            color: #333;
-        }
-        .form-group select,
-        .form-group input {
-            width: 100%;
-            padding: 12px;
-            border: 1px solid #ced4da;
-            border-radius: 8px;
-            font-size: 1em;
-            box-sizing: border-box;
-        }
-        .form-group select:focus,
-        .form-group input:focus {
-            outline: none;
-            border-color: #17a2b8;
-            box-shadow: 0 0 0 0.2rem rgba(23,162,184,0.25);
-        }
-        .btn-modal {
-            padding: 12px 30px;
-            border: none;
-            border-radius: 8px;
-            font-size: 1em;
-            cursor: pointer;
-            transition: all 0.3s;
-            margin-left: 10px;
-        }
-        .btn-modal-primary {
-            background: linear-gradient(135deg, #17a2b8 0%, #138496 100%);
-            color: white;
-        }
-        .btn-modal-primary:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 5px 15px rgba(23,162,184,0.4);
-        }
-        .btn-modal-secondary {
-            background: #6c757d;
-            color: white;
-        }
-        .btn-modal-secondary:hover {
-            background: #5a6268;
-        }
-        .target-info {
-            background: #f8f9fa;
-            padding: 15px;
-            border-radius: 8px;
-            margin-top: 10px;
-            font-size: 0.9em;
-            color: #666;
-        }
-        @keyframes fadeIn {
-            from { opacity: 0; }
-            to { opacity: 1; }
-        }
-        @keyframes slideDown {
-            from {
-                transform: translateY(-50px);
-                opacity: 0;
-            }
-            to {
-                transform: translateY(0);
-                opacity: 1;
-            }
-        }
-        .action-buttons {
-            position: fixed;
-            bottom: 30px;
-            right: 30px;
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-        }
-        .bulk-actions {
-            margin: 20px 0;
-            padding: 15px;
-            background: #f8f9fa;
-            border-radius: 10px;
-            display: none;
-        }
-        .bulk-actions.show {
-            display: block;
-        }
-        .btn-bulk-delete {
-            background: linear-gradient(135deg, #dc3545 0%, #c82333 100%);
-            color: white;
-            border: none;
-            padding: 10px 25px;
-            border-radius: 8px;
-            font-size: 1em;
-            cursor: pointer;
-            transition: all 0.3s;
-        }
-        .btn-bulk-delete:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 5px 15px rgba(220,53,69,0.4);
-        }
-        .btn-bulk-delete:disabled {
-            opacity: 0.5;
-            cursor: not-allowed;
-        }
-        .checkbox-cell {
-            text-align: center;
-            width: 50px;
-        }
-        input[type="checkbox"] {
-            width: 18px;
-            height: 18px;
-            cursor: pointer;
-        }
-        .btn {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            border: none;
-            padding: 15px 30px;
-            border-radius: 50px;
-            font-size: 1em;
-            cursor: pointer;
-            box-shadow: 0 5px 15px rgba(0,0,0,0.3);
-            transition: transform 0.3s, opacity 0.3s;
-            min-width: 200px;
-        }
-        .btn:hover {
-            transform: scale(1.05);
-        }
-        .btn:disabled {
-            opacity: 0.6;
-            cursor: not-allowed;
-        }
-        .btn-success {
-            background: linear-gradient(135deg, #28a745 0%, #20c997 100%);
-        }
-        .btn-warning {
-            background: linear-gradient(135deg, #ffc107 0%, #ff9800 100%);
-        }
-        .notification {
-            position: fixed;
-            top: 20px;
-            right: 20px;
-            padding: 15px 25px;
-            border-radius: 10px;
-            box-shadow: 0 5px 15px rgba(0,0,0,0.3);
-            z-index: 1000;
-            animation: slideIn 0.3s ease-out;
-            display: none;
-        }
-        .notification.show {
-            display: block;
-        }
-        .notification.success {
-            background: #d4edda;
-            color: #155724;
-            border: 1px solid #c3e6cb;
-        }
-        .notification.error {
-            background: #f8d7da;
-            color: #721c24;
-            border: 1px solid #f5c6cb;
-        }
-        .notification.info {
-            background: #d1ecf1;
-            color: #0c5460;
-            border: 1px solid #bee5eb;
-        }
-        @keyframes slideIn {
-            from {
-                transform: translateX(400px);
-                opacity: 0;
-            }
-            to {
-                transform: translateX(0);
-                opacity: 1;
-            }
-        }
-        .last-update {
-            text-align: center;
-            padding: 20px;
-            color: #666;
-            font-style: italic;
-        }
-        .no-data {
-            text-align: center;
-            padding: 40px;
-            color: #999;
-            font-size: 1.2em;
-        }
-    </style>
-    <script>
-        function refreshPage() {
-            location.reload();
-        }
-        
-        function showNotification(message, type) {
-            const notification = document.getElementById('notification');
-            notification.textContent = message;
-            notification.className = 'notification ' + type + ' show';
-            
-            setTimeout(() => {
-                notification.classList.remove('show');
-            }, 5000);
-        }
-        
-        function runBackupNow() {
-            const btn = document.getElementById('backupBtn');
-            btn.disabled = true;
-            btn.textContent = '⏳ Ejecutando...';
-            
-            showNotification('Iniciando backup manual...', 'info');
-            
-            fetch('/api/run-backup', { method: 'POST' })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.status === 'success') {
-                        showNotification('✅ Backup completado exitosamente', 'success');
-                        setTimeout(() => location.reload(), 2000);
-                    } else {
-                        showNotification('❌ Error: ' + data.message, 'error');
-                        btn.disabled = false;
-                        btn.textContent = '🔄 Ejecutar Backup';
-                    }
-                })
-                .catch(error => {
-                    showNotification('❌ Error de conexión: ' + error, 'error');
-                    btn.disabled = false;
-                    btn.textContent = '🔄 Ejecutar Backup';
-                });
-        }
-        
-        function deleteBackup(filename) {
-            if (!confirm('¿Está seguro de eliminar el backup:\\n\\n' + filename + '\\n\\nEsta acción no se puede deshacer.')) {
-                return;
-            }
-            
-            showNotification('Eliminando backup...', 'info');
-            
-            fetch('/api/delete-backup', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({ filename: filename })
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.status === 'success') {
-                    showNotification('✅ Backup eliminado correctamente', 'success');
-                    setTimeout(() => location.reload(), 1500);
-                } else {
-                    showNotification('❌ Error: ' + data.message, 'error');
-                }
-            })
-            .catch(error => {
-                showNotification('❌ Error de conexión: ' + error, 'error');
-            });
-        }
-        
-        let currentBackupFile = '';
-        let currentDatabase = '';
-        let restoreTargets = [];
-        
-        function openRestoreModal(filename, database) {
-            currentBackupFile = filename;
-            currentDatabase = database;
-            
-            document.getElementById('backupFilename').textContent = filename;
-            document.getElementById('originalDatabase').textContent = database;
-            
-            // Cargar destinos de restauración
-            fetch('/api/restore-targets')
-                .then(response => response.json())
-                .then(data => {
-                    restoreTargets = data.targets;
-                    const select = document.getElementById('targetServer');
-                    select.innerHTML = '<option value="">Seleccione un servidor...</option>';
-                    
-                    data.targets.forEach((target, index) => {
-                        const option = document.createElement('option');
-                        option.value = index;
-                        option.textContent = target.name + ' - ' + target.host;
-                        select.appendChild(option);
-                    });
-                    
-                    document.getElementById('restoreModal').classList.add('show');
-                })
-                .catch(error => {
-                    showNotification('❌ Error al cargar destinos: ' + error, 'error');
-                });
-        }
-        
-        function closeRestoreModal() {
-            document.getElementById('restoreModal').classList.remove('show');
-        }
-        
-        function updateTargetInfo() {
-            const select = document.getElementById('targetServer');
-            const targetIndex = select.value;
-            const targetInfo = document.getElementById('targetInfo');
-            
-            if (targetIndex !== '') {
-                const target = restoreTargets[targetIndex];
-                targetInfo.innerHTML = `
-                    <strong>📍 Destino seleccionado:</strong><br>
-                    <strong>Host:</strong> ${target.host}:${target.port}<br>
-                    <strong>Usuario:</strong> ${target.user}<br>
-                    <strong>Descripción:</strong> ${target.description}
-                `;
-                targetInfo.style.display = 'block';
-            } else {
-                targetInfo.style.display = 'none';
-            }
-        }
-        
-        function executeRestore() {
-            const targetSelect = document.getElementById('targetServer');
-            const targetIndex = targetSelect.value;
-            const dbName = document.getElementById('targetDatabase').value.trim();
-            
-            if (targetIndex === '') {
-                showNotification('⚠️ Debe seleccionar un servidor destino', 'error');
-                return;
-            }
-            
-            if (!dbName) {
-                showNotification('⚠️ Debe ingresar el nombre de la base de datos', 'error');
-                return;
-            }
-            
-            const target = restoreTargets[targetIndex];
-            
-            if (!confirm(`¿Está seguro de restaurar el backup en:\\n\\nServidor: ${target.name}\\nBase de datos: ${dbName}\\n\\nEsta acción sobrescribirá los datos existentes.`)) {
-                return;
-            }
-            
-            closeRestoreModal();
-            showNotification('🔄 Iniciando restauración...', 'info');
-            
-            fetch('/api/restore-backup', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    filename: currentBackupFile,
-                    target_index: parseInt(targetIndex),
-                    database_name: dbName
-                })
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.status === 'success') {
-                    showNotification('✅ Restauración completada exitosamente', 'success');
-                } else {
-                    showNotification('❌ Error: ' + data.message, 'error');
-                }
-            })
-            .catch(error => {
-                showNotification('❌ Error de conexión: ' + error, 'error');
-            });
-        }
-        
-        // Cerrar modal al hacer clic fuera
-        window.onclick = function(event) {
-            const modal = document.getElementById('restoreModal');
-            if (event.target == modal) {
-                closeRestoreModal();
-            }
-        }
-        
-        // Funciones para selección múltiple
-        function toggleSelectAll() {
-            const selectAll = document.getElementById('selectAll');
-            const checkboxes = document.querySelectorAll('.backup-checkbox');
-            
-            checkboxes.forEach(checkbox => {
-                checkbox.checked = selectAll.checked;
-            });
-            
-            updateBulkActions();
-        }
-        
-        function updateBulkActions() {
-            const checkboxes = document.querySelectorAll('.backup-checkbox:checked');
-            const bulkActions = document.getElementById('bulkActions');
-            const selectedCount = document.getElementById('selectedCount');
-            
-            if (checkboxes.length > 0) {
-                bulkActions.classList.add('show');
-                selectedCount.textContent = checkboxes.length;
-            } else {
-                bulkActions.classList.remove('show');
-                document.getElementById('selectAll').checked = false;
-            }
-        }
-        
-        function deleteSelectedBackups() {
-            const checkboxes = document.querySelectorAll('.backup-checkbox:checked');
-            const filenames = Array.from(checkboxes).map(cb => cb.value);
-            
-            if (filenames.length === 0) {
-                showNotification('⚠️ No hay backups seleccionados', 'error');
-                return;
-            }
-            
-            if (!confirm(`¿Está seguro de eliminar ${filenames.length} backup(s) seleccionado(s)?\n\nEsta acción no se puede deshacer.`)) {
-                return;
-            }
-            
-            showNotification(`Eliminando ${filenames.length} backup(s)...`, 'info');
-            
-            fetch('/api/delete-multiple-backups', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({ filenames: filenames })
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.status === 'success') {
-                    showNotification(`✅ ${data.deleted} backup(s) eliminado(s) correctamente`, 'success');
-                    setTimeout(() => location.reload(), 1500);
-                } else {
-                    showNotification('❌ Error: ' + data.message, 'error');
-                }
-            })
-            .catch(error => {
-                showNotification('❌ Error de conexión: ' + error, 'error');
-            });
-        }
-        
-        // Auto refresh cada 60 segundos
-        setTimeout(function() {
-            location.reload();
-        }, 60000);
-    </script>
-</head>
-<body>
-    <div class="container">
-        <div class="header">
-            <h1>📊 Monitor de Backups MySQL</h1>
-            <p>Estado en tiempo real de los respaldos de bases de datos</p>
-        </div>
-        
-        <div class="stats">
-            <div class="stat-card">
-                <h3>Total de Backups</h3>
-                <div class="value">{{ stats.total }}</div>
-            </div>
-            <div class="stat-card success">
-                <h3>Último Backup</h3>
-                <div class="value" style="font-size: 1.2em;">{{ stats.last_backup }}</div>
-            </div>
-            <div class="stat-card warning">
-                <h3>Espacio Usado</h3>
-                <div class="value">{{ stats.total_size }}</div>
-            </div>
-            <div class="stat-card {{ 'success' if stats.last_status == 'success' else 'error' }}">
-                <h3>Estado Último</h3>
-                <div class="value" style="font-size: 1.5em;">{{ '✓' if stats.last_status == 'success' else '✗' }}</div>
-            </div>
-        </div>
-        
-        <div class="backups-list">
-            <h2>📁 Archivos de Backup Recientes</h2>
-            
-            <div id="bulkActions" class="bulk-actions">
-                <span><strong><span id="selectedCount">0</span> backup(s) seleccionado(s)</strong></span>
-                <button class="btn-bulk-delete" onclick="deleteSelectedBackups()">
-                    🗑️ Eliminar seleccionados
-                </button>
-            </div>
-            
-            {% if backups %}
-            <table>
-                <thead>
-                    <tr>
-                        <th class="checkbox-cell">
-                            <input type="checkbox" id="selectAll" onchange="toggleSelectAll()" title="Seleccionar todos">
-                        </th>
-                        <th style="text-align: center;">#</th>
-                        <th>Fecha/Hora</th>
-                        <th>Base de Datos</th>
-                        <th>Tamaño</th>
-                        <th>Estado</th>
-                        <th style="text-align: center;">Acciones</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for backup in backups %}
-                    <tr>
-                        <td class="checkbox-cell">
-                            <input type="checkbox" class="backup-checkbox" value="{{ backup.filename }}" onchange="updateBulkActions()">
-                        </td>
-                        <td style="text-align: center;"><strong>{{ loop.index }}</strong></td>
-                        <td>{{ backup.datetime }}</td>
-                        <td><strong>{{ backup.database }}</strong></td>
-                        <td>{{ backup.size }}</td>
-                        <td><span class="status-badge status-success">Completo</span></td>
-                        <td style="text-align: center;">
-                            <button class="btn-restore" onclick="openRestoreModal('{{ backup.filename }}', '{{ backup.database }}')" title="Restaurar backup">
-                                ♻️
-                            </button>
-                            <button class="btn-delete" onclick="deleteBackup('{{ backup.filename }}')" title="Eliminar backup">
-                                🗑️
-                            </button>
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-            {% else %}
-            <div class="no-data">
-                <p>No hay backups disponibles</p>
-            </div>
-            {% endif %}
-        </div>
-        
-        <div class="last-update">
-            Última actualización: {{ current_time }}
-        </div>
-    </div>
-    
-    <div id="notification" class="notification"></div>
-    
-    <!-- Modal de Restauración -->
-    <div id="restoreModal" class="modal">
-        <div class="modal-content">
-            <div class="modal-header">
-                <span class="close" onclick="closeRestoreModal()">&times;</span>
-                <h2>♻️ Restaurar Backup</h2>
-            </div>
-            <div class="modal-body">
-                <div class="form-group">
-                    <label>📁 Archivo de backup:</label>
-                    <div style="padding: 10px; background: #f8f9fa; border-radius: 5px; font-family: monospace;">
-                        <span id="backupFilename"></span>
-                    </div>
-                </div>
-                
-                <div class="form-group">
-                    <label>💾 Base de datos original:</label>
-                    <div style="padding: 10px; background: #f8f9fa; border-radius: 5px;">
-                        <span id="originalDatabase"></span>
-                    </div>
-                </div>
-                
-                <div class="form-group">
-                    <label>🖥️ Servidor destino:</label>
-                    <select id="targetServer" onchange="updateTargetInfo()">
-                        <option value="">Cargando...</option>
-                    </select>
-                </div>
-                
-                <div id="targetInfo" class="target-info" style="display: none;"></div>
-                
-                <div class="form-group">
-                    <label>🗄️ Nombre de la base de datos destino:</label>
-                    <input type="text" id="targetDatabase" placeholder="Nombre de la base de datos" />
-                    <small style="color: #666; display: block; margin-top: 5px;">
-                        ⚠️ Si la base de datos existe, será eliminada y recreada
-                    </small>
-                </div>
-            </div>
-            <div class="modal-footer">
-                <button class="btn-modal btn-modal-secondary" onclick="closeRestoreModal()">Cancelar</button>
-                <button class="btn-modal btn-modal-primary" onclick="executeRestore()">Restaurar</button>
-            </div>
-        </div>
-    </div>
-    
-    <div class="action-buttons">
-        <button id="backupBtn" class="btn btn-success" onclick="runBackupNow()">🔄 Ejecutar Backup</button>
-        <button class="btn" onclick="refreshPage()">♻️ Actualizar</button>
-    </div>
-</body>
-</html>
-"""
+DEFAULT_BACKUP_CONFIG = {
+    'databases': ['db_springboot_cloud', 'gastos_db', 'ruleta_db', 'traking', 'telegram_bot'],
+    'schedule_time': '23:30',
+    'source_db_index': None,
+}
+
+_backup_job_lock = threading.Lock()
+_backup_job = {
+    'status': 'idle',   # idle | running | success | error
+    'lines': [],
+    'started_at': None,
+    'finished_at': None,
+    'return_code': None,
+}
+
+
+def get_backup_config():
+    """Leer configuración de respaldo desde archivo, usando valores por defecto si no existe"""
+    if BACKUP_CONFIG_FILE.exists():
+        try:
+            with open(BACKUP_CONFIG_FILE, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return dict(DEFAULT_BACKUP_CONFIG)
+
+
+def public_server(server):
+    """Copia de un servidor sin la contraseña, para enviarla al navegador."""
+    return {k: v for k, v in server.items() if k != 'password'}
+
+
+def public_backup_config(config):
+    """Copia de la configuración sin contraseñas; solo indica si hay una guardada."""
+    public = dict(config)
+    manual = config.get('source_manual')
+    if isinstance(manual, dict):
+        public['source_manual'] = {k: v for k, v in manual.items() if k != 'password'}
+        public['source_manual']['has_password'] = bool(manual.get('password'))
+    return public
+
+
+def format_size(size_bytes):
+    """Formato legible para tamaños de archivo"""
+    if size_bytes >= 1024 ** 3:
+        return f"{size_bytes / 1024 ** 3:.1f} GB"
+    if size_bytes >= 1024 ** 2:
+        return f"{size_bytes / 1024 ** 2:.1f} MB"
+    if size_bytes >= 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes} B"
+
+
+def is_safe_redirect_url(target):
+    """Evitar redirecciones abiertas fuera del host actual."""
+    if not target:
+        return False
+
+    ref_url = urlparse(request.host_url)
+    test_url = urlparse(urljoin(request.host_url, target))
+    return test_url.scheme in {'http', 'https'} and ref_url.netloc == test_url.netloc
+
+
+@app.before_request
+def require_login():
+    """Proteger la interfaz web y APIs con una sesión simple."""
+    if not LOGIN_ENABLED:
+        return None
+
+    if request.endpoint in {'login', 'logout', 'static', 'health'}:
+        return None
+
+    if request.path == '/favicon.ico' or session.get('is_authenticated'):
+        return None
+
+    if request.path.startswith('/api/'):
+        return jsonify({
+            'status': 'error',
+            'message': 'Autenticación requerida',
+            'redirect': url_for('login')
+        }), 401
+
+    next_url = request.full_path if request.query_string else request.path
+    return redirect(url_for('login', next=next_url))
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    """Formulario de acceso básico para proteger el monitor."""
+    if not LOGIN_ENABLED:
+        return redirect(url_for('index'))
+
+    if session.get('is_authenticated'):
+        return redirect(url_for('index'))
+
+    next_url = request.args.get('next') or request.form.get('next') or url_for('index')
+    if not is_safe_redirect_url(next_url):
+        next_url = url_for('index')
+
+    error = None
+    if request.method == 'POST':
+        username = (request.form.get('username') or '').strip()
+        password = request.form.get('password') or ''
+
+        if hmac.compare_digest(username, LOGIN_USERNAME) and hmac.compare_digest(password, LOGIN_PASSWORD):
+            session.clear()
+            session['is_authenticated'] = True
+            session['username'] = username
+            return redirect(next_url)
+
+        error = 'Usuario o contrasena invalido'
+
+    return render_template('login.html', error=error, next_url=next_url)
+
+
+@app.route('/logout', methods=['POST'])
+def logout():
+    """Cerrar la sesión actual del monitor."""
+    session.clear()
+    return redirect(url_for('login' if LOGIN_ENABLED else 'index'))
 
 def get_backup_stats():
     """Obtener estadísticas de los backups"""
@@ -813,16 +246,20 @@ def get_backup_stats():
         'total_size': '0 MB',
         'last_status': 'unknown'
     }
-    
+
+    logger.info("[stats] Leyendo directorio: %s (existe=%s)", BACKUP_DIR, BACKUP_DIR.exists())
+
     if BACKUP_DIR.exists():
-        backup_files = sorted(BACKUP_DIR.glob('*.sql.gz'), key=os.path.getmtime, reverse=True)
+        backup_files = sorted(BACKUP_DIR.rglob('*.sql.gz'), key=os.path.getmtime, reverse=True)
         stats['total'] = len(backup_files)
-        
+        logger.info("[stats] Archivos *.sql.gz encontrados: %d", len(backup_files))
+
         if backup_files:
             last_file = backup_files[0]
             last_time = datetime.fromtimestamp(last_file.stat().st_mtime)
             stats['last_backup'] = last_time.strftime('%d/%m/%Y %H:%M')
-            
+            logger.info("[stats] Ultimo archivo: %s (%s)", last_file.name, stats['last_backup'])
+
             # Calcular tamaño total
             total_bytes = sum(f.stat().st_size for f in backup_files)
             total_mb = total_bytes / (1024 * 1024)
@@ -830,70 +267,254 @@ def get_backup_stats():
                 stats['total_size'] = f"{total_mb/1024:.1f} GB"
             else:
                 stats['total_size'] = f"{total_mb:.1f} MB"
-    
-    # Leer último estado del archivo de estado
-    if STATUS_FILE.exists():
-        try:
-            with open(STATUS_FILE, 'r') as f:
-                status_data = json.load(f)
-                stats['last_status'] = status_data.get('status', 'unknown')
-        except:
-            pass
-    
+            logger.info("[stats] Espacio total: %s", stats['total_size'])
+        else:
+            logger.warning("[stats] No se encontraron archivos .sql.gz en %s", BACKUP_DIR)
+            # Listar todo lo que haya en el directorio para diagnóstico
+            all_files = list(BACKUP_DIR.iterdir())
+            logger.info("[stats] Contenido del directorio (%d entradas): %s",
+                        len(all_files), [f.name for f in all_files[:20]])
+    else:
+        logger.error("[stats] El directorio de backups NO existe: %s", BACKUP_DIR)
+
+    # Leer último estado del archivo de estado (con el detalle de cada base)
+    detail = get_last_status_detail()
+    stats['last_status'] = detail['status']
+    stats['last_status_detail'] = detail
+    logger.info("[stats] Estado leido: %s (%s/%s)", detail['status'], detail.get('ok'), detail.get('total'))
     return stats
 
-def get_recent_backups(limit=20):
+
+def get_last_status_detail():
+    """Estado de la última ejecución de backup de bases de datos.
+
+    status: success (todas OK) · partial (algunas fallaron) · error (todas fallaron) · unknown
+    """
+    path = STATUS_FILE if STATUS_FILE.exists() else LEGACY_STATUS_FILE
+    detail = {'status': 'unknown', 'ok': 0, 'failed': 0, 'total': 0, 'timestamp': None,
+              'failed_items': [], 'run_id': None, 'host': None}
+    if not path.exists():
+        return detail
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception as e:
+        logger.warning("[stats] Error al leer status file: %s", e)
+        return detail
+    ok = int(data.get('success_count') or 0)
+    failed = int(data.get('failed_count') or 0)
+    detail.update(ok=ok, failed=failed, total=int(data.get('total_databases') or ok + failed),
+                  timestamp=data.get('timestamp'), run_id=data.get('run_id'), host=data.get('host'))
+    # Los archivos antiguos marcaban 'error' aunque solo fallara una base: se recalcula
+    detail['status'] = run_history.classify(ok, failed) if (ok or failed) else data.get('status', 'unknown')
+
+    results = data.get('results')
+    if results:
+        detail['failed_items'] = [{'name': r.get('name'), 'detail': r.get('detail', '')}
+                                  for r in results if r.get('status') != 'ok']
+    elif failed:
+        # Formato antiguo sin detalle: tomarlo de la ejecución equivalente del historial
+        run = next((r for r in run_history.load_runs() if r.get('kind') == 'db'), None)
+        if run and data.get('timestamp', '')[:16] == (run.get('finished_at') or '')[:16]:
+            detail['run_id'] = run['id']
+            detail['host'] = run.get('source')
+            detail['failed_items'] = [{'name': i.get('name'), 'detail': i.get('detail', '')}
+                                      for i in run.get('items', []) if i.get('status') != 'ok']
+    return detail
+
+def get_recent_backups(limit=None):
     """Obtener lista de backups recientes"""
     backups = []
-    
+
     if BACKUP_DIR.exists():
-        backup_files = sorted(BACKUP_DIR.glob('*.sql.gz'), key=os.path.getmtime, reverse=True)[:limit]
-        
+        all_files = sorted(BACKUP_DIR.rglob('*.sql.gz'), key=os.path.getmtime, reverse=True)
+        backup_files = all_files[:limit] if limit else all_files
+        logger.info("[backups] Total *.sql.gz: %d  (limit=%s, devolviendo %d)",
+                    len(all_files), limit, len(backup_files))
+
+        skipped = 0
         for backup_file in backup_files:
+            # Determinar host de origen (subcarpeta) o vacío si está en raíz
+            host_folder = backup_file.parent.name if backup_file.parent != BACKUP_DIR else ''
+
             # Parsear nombre del archivo
             filename = backup_file.stem.replace('.sql', '')
             parts = filename.rsplit('_', 2)
-            
+
             if len(parts) >= 3:
                 db_name = '_'.join(parts[:-2])
                 date_str = parts[-2]
                 time_str = parts[-1]
-                
+
                 # Formatear fecha y hora
                 try:
                     dt = datetime.strptime(f"{date_str}_{time_str}", "%Y%m%d_%H%M%S")
                     formatted_datetime = dt.strftime("%d/%m/%Y %H:%M:%S")
-                except:
+                except Exception:
                     formatted_datetime = f"{date_str} {time_str}"
-                
+
                 # Calcular tamaño
                 size_bytes = backup_file.stat().st_size
                 size_mb = size_bytes / (1024 * 1024)
                 formatted_size = f"{size_mb:.2f} MB"
-                
+
+                # filename relativo a BACKUP_DIR para que delete/restore funcionen
+                rel_filename = str(backup_file.relative_to(BACKUP_DIR))
+
                 backups.append({
                     'database': db_name,
                     'datetime': formatted_datetime,
                     'size': formatted_size,
                     'path': str(backup_file),
-                    'filename': backup_file.name
+                    'filename': rel_filename,
+                    'host': host_folder,
                 })
-    
+            else:
+                skipped += 1
+                logger.warning("[backups] Archivo con nombre inesperado (ignorado): %s", backup_file.name)
+
+        if skipped:
+            logger.warning("[backups] %d archivo(s) ignorados por nombre invalido", skipped)
+    else:
+        logger.error("[backups] Directorio no existe: %s", BACKUP_DIR)
+
     return backups
 
 @app.route('/')
 def index():
     """Página principal"""
     stats = get_backup_stats()
-    backups = get_recent_backups()
     current_time = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     
-    return render_template_string(
-        HTML_TEMPLATE,
+    return render_template(
+        'index.html',
         stats=stats,
-        backups=backups,
-        current_time=current_time
+        current_time=current_time,
+        logged_username=session.get('username')
     )
+
+@app.route('/api/debug')
+def api_debug():
+    """Endpoint de diagnóstico: muestra el estado real del sistema de archivos"""
+    import glob as _glob
+    info = {
+        'backup_dir': str(BACKUP_DIR),
+        'backup_dir_exists': BACKUP_DIR.exists(),
+        'backup_dir_is_dir': BACKUP_DIR.is_dir() if BACKUP_DIR.exists() else None,
+        'cwd': os.getcwd(),
+        'config_file': str(BACKUP_CONFIG_FILE),
+        'config_file_exists': BACKUP_CONFIG_FILE.exists(),
+        'status_file_exists': STATUS_FILE.exists(),
+    }
+
+    if BACKUP_DIR.exists():
+        all_entries = list(BACKUP_DIR.iterdir())
+        sql_gz = [f for f in all_entries if f.name.endswith('.sql.gz')]
+        other = [f for f in all_entries if not f.name.endswith('.sql.gz')]
+        info['total_entries'] = len(all_entries)
+        info['sql_gz_count'] = len(sql_gz)
+        info['other_files'] = [f.name for f in other[:20]]
+        info['newest_10'] = [
+            {'name': f.name, 'size': format_size(f.stat().st_size),
+             'mtime': datetime.fromtimestamp(f.stat().st_mtime).strftime('%Y-%m-%d %H:%M:%S')}
+            for f in sorted(sql_gz, key=lambda x: x.stat().st_mtime, reverse=True)[:10]
+        ]
+    else:
+        # Listar directorios padre para ayudar a diagnósticar el mount
+        parent = BACKUP_DIR.parent
+        info['parent_dir'] = str(parent)
+        info['parent_exists'] = parent.exists()
+        if parent.exists():
+            info['parent_contents'] = [f.name for f in parent.iterdir()]
+
+    if BACKUP_CONFIG_FILE.exists():
+        try:
+            with open(BACKUP_CONFIG_FILE, 'r', encoding='utf-8') as f:
+                info['config'] = public_backup_config(json.load(f))
+        except Exception as e:
+            info['config_error'] = str(e)
+
+    logger.info("[debug] %s", json.dumps(info, ensure_ascii=False))
+    return jsonify({'status': 'success', 'info': info})
+
+
+def _run_summary(r):
+    """Versión liviana de un registro del historial para listados."""
+    items = r.get('items') or []
+    return {k: r.get(k) for k in ('id', 'kind', 'name', 'trigger', 'started_at', 'finished_at', 'duration_s',
+                                  'status', 'summary', 'source', 'destination', 'bytes', 'imported')} | {
+        'items_total': len(items),
+        'items_failed': sum(1 for i in items if i.get('status') not in ('ok', 'success')),
+    }
+
+
+@app.route('/api/history')
+def api_history():
+    """Historial de ejecuciones (bases de datos y archivos) con filtros y paginación."""
+    kind = request.args.get('kind') or ''
+    status = request.args.get('status') or ''
+    query = (request.args.get('q') or '').strip().lower()
+    limit = min(max(request.args.get('limit', 50, type=int), 1), 200)
+    offset = max(request.args.get('offset', 0, type=int), 0)
+    runs = run_history.load_runs()
+    if kind in ('db', 'files'):
+        runs = [r for r in runs if r.get('kind') == kind]
+    if status == 'problems':
+        runs = [r for r in runs if r.get('status') not in ('success',)]
+    elif status:
+        runs = [r for r in runs if r.get('status') == status]
+    if query:
+        def haystack(r):
+            parts = [r.get('name'), r.get('summary'), r.get('source'), r.get('destination')]
+            parts += [f"{i.get('name')} {i.get('detail')}" for i in r.get('items') or []]
+            return ' '.join(str(p) for p in parts if p).lower()
+        runs = [r for r in runs if query in haystack(r)]
+    page = runs[offset:offset + limit]
+    return jsonify({'status': 'success', 'runs': [_run_summary(r) for r in page],
+                    'total': len(runs), 'offset': offset, 'limit': limit})
+
+
+@app.route('/api/history/<run_id>')
+def api_history_run(run_id):
+    run = run_history.get_run(run_id)
+    if not run:
+        return jsonify({'status': 'error', 'message': 'Ejecución no encontrada'}), 404
+    try:
+        log_text = run_history.read_run_log(run_id)
+    except ValueError:
+        log_text = None
+    return jsonify({'status': 'success', 'run': run, 'log': log_text})
+
+
+@app.route('/api/history/<run_id>/log')
+def api_history_run_log(run_id):
+    try:
+        log_text = run_history.read_run_log(run_id)
+    except ValueError:
+        log_text = None
+    if log_text is None:
+        return jsonify({'status': 'error', 'message': 'Log no disponible'}), 404
+    return app.response_class(log_text, mimetype='text/plain; charset=utf-8',
+                              headers={'Content-Disposition': f'attachment; filename={run_id}.log'})
+
+
+@app.route('/api/system-logs')
+def api_system_logs():
+    """Últimas líneas de los logs del servicio (solo archivos permitidos)."""
+    name = request.args.get('file', 'backup_mysql.log')
+    lines = min(max(request.args.get('lines', 500, type=int), 50), 5000)
+    path = SYSTEM_LOG_FILES.get(name)
+    if path is None:
+        return jsonify({'status': 'error', 'message': 'Archivo de log no permitido'}), 400
+    if not path.exists():
+        return jsonify({'status': 'success', 'file': name, 'lines': [], 'size': 0})
+    from collections import deque
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        tail = deque(f, maxlen=lines)
+    return jsonify({'status': 'success', 'file': name, 'size': path.stat().st_size,
+                    'lines': [run_history.sanitize(l.rstrip('\n')) for l in tail],
+                    'files': list(SYSTEM_LOG_FILES)})
+
 
 @app.route('/api/stats')
 def api_stats():
@@ -921,48 +542,84 @@ def health():
 
 @app.route('/api/run-backup', methods=['POST'])
 def run_backup():
-    """Ejecuta un backup manual"""
-    import logging
-    
+    """Inicia un backup manual en segundo plano y retorna inmediatamente."""
+    global _backup_job
+    with _backup_job_lock:
+        if _backup_job['status'] == 'running':
+            return jsonify({'status': 'already_running', 'message': 'Ya hay un backup en ejecución'})
+        _backup_job = {
+            'status': 'running',
+            'lines': [],
+            'started_at': datetime.now().isoformat(),
+            'finished_at': None,
+            'return_code': None,
+        }
+
+    logger.info("=" * 60)
+    logger.info("BACKUP MANUAL iniciado desde interfaz web")
+    logger.info("=" * 60)
+
+    thread = threading.Thread(target=_run_backup_thread, daemon=True)
+    thread.start()
+    return jsonify({'status': 'started', 'message': 'Backup iniciado'})
+
+
+def _run_backup_thread():
+    """Hilo que ejecuta backup_mysql.py y captura la salida línea a línea."""
+    global _backup_job
     try:
-        logging.info("Ejecutando backup manual desde interfaz web...")
-        
-        # Ejecutar el script de backup
-        result = subprocess.run(
+        proc = subprocess.Popen(
             ['python', '/app/backup_mysql.py'],
-            capture_output=True,
+            env={**os.environ, 'BACKUP_TRIGGER': 'manual'},   # queda registrado en el historial
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
-            timeout=300  # Timeout de 5 minutos
         )
-        
-        if result.returncode == 0:
-            return jsonify({
-                'status': 'success',
-                'message': 'Backup completado exitosamente',
-                'output': result.stdout
-            })
+        for raw_line in proc.stdout:
+            stripped = raw_line.rstrip('\n')
+            if stripped:
+                logger.info("[backup] %s", stripped)
+                with _backup_job_lock:
+                    _backup_job['lines'].append(stripped)
+        proc.wait()
+        return_code = proc.returncode
+        with _backup_job_lock:
+            _backup_job['return_code'] = return_code
+            _backup_job['status'] = 'success' if return_code == 0 else 'error'
+            _backup_job['finished_at'] = datetime.now().isoformat()
+        if return_code == 0:
+            logger.info("BACKUP MANUAL completado exitosamente (código de salida: 0)")
         else:
-            return jsonify({
-                'status': 'error',
-                'message': 'Error al ejecutar backup',
-                'error': result.stderr
-            }), 500
-            
-    except subprocess.TimeoutExpired:
-        return jsonify({
-            'status': 'error',
-            'message': 'Timeout: El backup tardó más de 5 minutos'
-        }), 500
-    except Exception as e:
-        return jsonify({
-            'status': 'error',
-            'message': str(e)
-        }), 500
+            logger.error("BACKUP MANUAL falló (código de salida: %d)", return_code)
+    except Exception as exc:
+        logger.exception("BACKUP MANUAL: Error inesperado en hilo - %s", exc)
+        with _backup_job_lock:
+            _backup_job['lines'].append(f'ERROR INTERNO: {exc}')
+            _backup_job['status'] = 'error'
+            _backup_job['finished_at'] = datetime.now().isoformat()
+
+
+@app.route('/api/backup-job-status', methods=['GET'])
+def backup_job_status():
+    """Retorna el estado del backup manual en curso (o el último ejecutado).
+    Acepta ?offset=N para devolver solo las líneas nuevas desde la posición N."""
+    offset = request.args.get('offset', 0, type=int)
+    with _backup_job_lock:
+        job = dict(_backup_job)
+        total = len(job['lines'])
+        new_lines = job['lines'][offset:]
+    return jsonify({
+        'status': job['status'],
+        'lines': new_lines,
+        'total_lines': total,
+        'started_at': job['started_at'],
+        'finished_at': job['finished_at'],
+        'return_code': job['return_code'],
+    })
 
 @app.route('/api/delete-backup', methods=['POST'])
 def delete_backup():
     """Elimina un archivo de backup"""
-    import logging
     
     try:
         data = request.get_json()
@@ -983,13 +640,19 @@ def delete_backup():
                 'message': 'Archivo no encontrado'
             }), 404
         
-        # Validar que es un archivo de backup válido (seguridad)
-        if not backup_path.suffix == '.gz' or not backup_path.parent == BACKUP_DIR:
+        # Validar que es un archivo de backup válido (seguridad: sin path traversal)
+        if '..' in str(filename) or not backup_path.suffix == '.gz':
             return jsonify({
                 'status': 'error',
                 'message': 'Archivo inválido'
             }), 400
-        
+        resolved = backup_path.resolve()
+        if not str(resolved).startswith(str(BACKUP_DIR.resolve())):
+            return jsonify({
+                'status': 'error',
+                'message': 'Archivo inválido'
+            }), 400
+
         # Eliminar el archivo
         backup_path.unlink()
         
@@ -1034,8 +697,11 @@ def delete_multiple_backups():
                     errors.append(f'{filename}: No encontrado')
                     continue
                 
-                # Validar que es un archivo de backup válido (seguridad)
-                if not backup_path.suffix == '.gz' or not backup_path.parent == BACKUP_DIR:
+                # Validar que es un archivo de backup válido (seguridad: sin path traversal)
+                if '..' in str(filename) or not backup_path.suffix == '.gz':
+                    errors.append(f'{filename}: Archivo inválido')
+                    continue
+                if not str(backup_path.resolve()).startswith(str(BACKUP_DIR.resolve())):
                     errors.append(f'{filename}: Archivo inválido')
                     continue
                 
@@ -1090,7 +756,7 @@ def get_restore_targets():
         
         return jsonify({
             'status': 'success',
-            'targets': config.get('databases', [])
+            'targets': [public_server(t) for t in config.get('databases', [])]
         })
         
     except Exception as e:
@@ -1098,6 +764,69 @@ def get_restore_targets():
             'status': 'error',
             'message': str(e)
         }), 500
+
+def get_table_summary(target, database_name):
+    """Consulta la cantidad de registros por tabla en la base de datos restaurada."""
+    import logging
+
+    mysql_base = [
+        'mysql',
+        f'--host={target["host"]}',
+        f'--port={target["port"]}',
+        f'--user={target["user"]}',
+        f'--password={target["password"]}',
+        '--skip-ssl',
+        '--batch',
+        '--skip-column-names',
+        database_name,
+    ]
+
+    # Obtener lista de tablas
+    show_result = subprocess.run(
+        mysql_base + ['-e', 'SHOW TABLES;'],
+        capture_output=True, text=True, timeout=30
+    )
+    if show_result.returncode != 0:
+        logging.warning(f"No se pudo obtener lista de tablas: {show_result.stderr}")
+        return []
+
+    tables = [t.strip() for t in show_result.stdout.splitlines() if t.strip()]
+    if not tables:
+        return []
+
+    # Contar registros de todas las tablas en una única consulta UNION ALL
+    union_parts = [
+        "SELECT '{}' AS tbl, COUNT(*) AS cnt FROM `{}`".format(
+            t.replace("'", "''"),
+            t.replace('`', '``')
+        )
+        for t in tables
+    ]
+    count_query = ' UNION ALL '.join(union_parts)
+
+    count_result = subprocess.run(
+        mysql_base + ['-e', count_query],
+        capture_output=True, text=True, timeout=120
+    )
+    if count_result.returncode != 0:
+        logging.warning(f"No se pudo contar registros: {count_result.stderr}")
+        return [{'table': t, 'rows': None} for t in sorted(tables)]
+
+    summary = []
+    for line in count_result.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split('\t')
+        if len(parts) == 2:
+            try:
+                summary.append({'table': parts[0], 'rows': int(parts[1])})
+            except ValueError:
+                summary.append({'table': parts[0], 'rows': 0})
+
+    summary.sort(key=lambda x: x['table'])
+    return summary
+
 
 @app.route('/api/restore-backup', methods=['POST'])
 def restore_backup():
@@ -1120,8 +849,9 @@ def restore_backup():
         filename = data.get('filename')
         target_index = data.get('target_index')
         database_name = data.get('database_name')
+        truncate_before = data.get('truncate_before', True)
         
-        logging.info(f"Parámetros - Archivo: {filename}, Target Index: {target_index}, DB: {database_name}")
+        logging.info(f"Parámetros - Archivo: {filename}, Target Index: {target_index}, DB: {database_name}, Truncar: {truncate_before}")
         
         if not filename or target_index is None or not database_name:
             logging.error(f"Parámetros incompletos - filename: {filename}, target_index: {target_index}, database_name: {database_name}")
@@ -1172,35 +902,38 @@ def restore_backup():
         target = targets[target_index]
         logging.info(f"Target seleccionado: {target['name']} - {target['host']}:{target['port']}")
         
-        # Limpiar (eliminar y recrear) la base de datos destino
-        drop_cmd = [
-            'mysql',
-            f'--host={target["host"]}',
-            f'--port={target["port"]}',
-            f'--user={target["user"]}',
-            f'--password={target["password"]}',
-            '--skip-ssl',
-            '-e',
-            f'DROP DATABASE IF EXISTS `{database_name}`; CREATE DATABASE `{database_name}`;'
-        ]
-        
-        logging.info(f"Ejecutando comando DROP/CREATE DATABASE...")
-        logging.debug(f"Comando (sin password): mysql --host={target['host']} --port={target['port']} --user={target['user']} --skip-ssl -e 'DROP DATABASE IF EXISTS `{database_name}`; CREATE DATABASE `{database_name}`;'")
-        
-        result = subprocess.run(drop_cmd, capture_output=True, text=True, timeout=30)
-        
-        logging.debug(f"Return code DROP/CREATE: {result.returncode}")
-        logging.debug(f"STDOUT: {result.stdout}")
-        logging.debug(f"STDERR: {result.stderr}")
-        
-        if result.returncode != 0:
-            logging.error(f"Error al preparar base de datos: {result.stderr}")
-            return jsonify({
-                'status': 'error',
-                'message': f'Error al preparar base de datos: {result.stderr}'
-            }), 500
-        
-        logging.info(f"Base de datos {database_name} preparada correctamente")
+        if truncate_before:
+            # Limpiar (eliminar y recrear) la base de datos destino
+            drop_cmd = [
+                'mysql',
+                f'--host={target["host"]}',
+                f'--port={target["port"]}',
+                f'--user={target["user"]}',
+                f'--password={target["password"]}',
+                '--skip-ssl',
+                '-e',
+                f'DROP DATABASE IF EXISTS `{database_name}`; CREATE DATABASE `{database_name}`;'
+            ]
+            
+            logging.info(f"Ejecutando comando DROP/CREATE DATABASE...")
+            logging.debug(f"Comando (sin password): mysql --host={target['host']} --port={target['port']} --user={target['user']} --skip-ssl -e 'DROP DATABASE IF EXISTS `{database_name}`; CREATE DATABASE `{database_name}`;'")
+            
+            result = subprocess.run(drop_cmd, capture_output=True, text=True, timeout=30)
+            
+            logging.debug(f"Return code DROP/CREATE: {result.returncode}")
+            logging.debug(f"STDOUT: {result.stdout}")
+            logging.debug(f"STDERR: {result.stderr}")
+            
+            if result.returncode != 0:
+                logging.error(f"Error al preparar base de datos: {result.stderr}")
+                return jsonify({
+                    'status': 'error',
+                    'message': f'Error al preparar base de datos: {result.stderr}'
+                }), 500
+            
+            logging.info(f"Base de datos {database_name} eliminada y recreada correctamente")
+        else:
+            logging.info(f"Restaurando sin truncar - cargando sobre base de datos existente: {database_name}")
         
         # Restaurar el backup usando gunzip y pipe a mysql
         gunzip_cmd = ['gunzip', '-c', str(backup_path)]
@@ -1259,11 +992,21 @@ def restore_backup():
             }), 500
         
         logging.info(f"✅ Backup {filename} restaurado exitosamente en {target['name']} como {database_name}")
+
+        # Obtener resumen de tablas y registros restaurados
+        logging.info("Consultando resumen de tablas restauradas...")
+        table_summary = get_table_summary(target, database_name)
+        total_records = sum(r['rows'] for r in table_summary if isinstance(r.get('rows'), int))
+        logging.info(f"Resumen: {len(table_summary)} tabla(s), {total_records} registro(s)")
         logging.info("=== FIN DE PROCESO DE RESTAURACIÓN ===")
-        
+
         return jsonify({
             'status': 'success',
-            'message': f'Backup restaurado correctamente en {target["name"]}'
+            'message': f'Backup restaurado correctamente en {target["name"]}',
+            'table_summary': table_summary,
+            'total_records': total_records,
+            'database_name': database_name,
+            'server_name': target['name']
         })
         
     except subprocess.TimeoutExpired as e:
@@ -1283,5 +1026,203 @@ def restore_backup():
             'message': error_msg
         }), 500
 
+@app.route('/api/backups-grouped')
+def api_backups_grouped():
+    """API para obtener backups agrupados por día con paginación"""
+    try:
+        page = request.args.get('page', 1, type=int)
+        per_page = request.args.get('per_page', 10, type=int)
+        per_page = min(max(per_page, 1), 50)
+        page = max(page, 1)
+
+        groups = {}
+        logger.info("[grouped] BACKUP_DIR=%s  existe=%s  page=%d  per_page=%d",
+                    BACKUP_DIR, BACKUP_DIR.exists(), page, per_page)
+        if BACKUP_DIR.exists():
+            backup_files = sorted(BACKUP_DIR.rglob('*.sql.gz'), key=os.path.getmtime, reverse=True)
+            logger.info("[grouped] Archivos *.sql.gz encontrados: %d", len(backup_files))
+            for backup_file in backup_files:
+                host_folder = backup_file.parent.name if backup_file.parent != BACKUP_DIR else ''
+                filename = backup_file.stem.replace('.sql', '')
+                parts = filename.rsplit('_', 2)
+                if len(parts) >= 3:
+                    db_name = '_'.join(parts[:-2])
+                    date_str = parts[-2]
+                    time_str = parts[-1]
+                    try:
+                        dt = datetime.strptime(f"{date_str}_{time_str}", "%Y%m%d_%H%M%S")
+                        formatted_datetime = dt.strftime("%d/%m/%Y %H:%M:%S")
+                        date_key = date_str
+                        formatted_date = dt.strftime("%d/%m/%Y")
+                    except Exception:
+                        formatted_datetime = f"{date_str} {time_str}"
+                        date_key = date_str
+                        formatted_date = date_str
+
+                    size_bytes = backup_file.stat().st_size
+                    formatted_size = f"{size_bytes / (1024*1024):.2f} MB"
+                    rel_filename = str(backup_file.relative_to(BACKUP_DIR))
+
+                    # Clave de grupo: fecha + host, para distinguir mismo día con distintas IPs
+                    date_key = f"{date_str}__{host_folder}" if host_folder else date_str
+
+                    if date_key not in groups:
+                        groups[date_key] = {
+                            'date_key': date_key,
+                            'date': formatted_date,
+                            'backups': [],
+                            'databases': [],
+                            'hosts': [host_folder] if host_folder else [],
+                            'total_size_bytes': 0,
+                        }
+                    groups[date_key]['backups'].append({
+                        'database': db_name,
+                        'datetime': formatted_datetime,
+                        'size': formatted_size,
+                        'filename': rel_filename,
+                        'host': host_folder,
+                    })
+                    groups[date_key]['total_size_bytes'] += size_bytes
+                    if db_name not in groups[date_key]['databases']:
+                        groups[date_key]['databases'].append(db_name)
+                    if host_folder and host_folder not in groups[date_key]['hosts']:
+                        groups[date_key]['hosts'].append(host_folder)
+
+        logger.info("[grouped] Dias agrupados: %d  total_backups: %d  devolviendo pagina %d",
+                    len(groups), sum(len(v['backups']) for v in groups.values()), page)
+        sorted_groups = sorted(groups.values(), key=lambda g: g['date_key'], reverse=True)
+        for g in sorted_groups:
+            mb = g['total_size_bytes'] / (1024 * 1024)
+            g['total_size'] = f"{mb/1024:.1f} GB" if mb >= 1024 else f"{mb:.1f} MB"
+            del g['total_size_bytes']
+            g['count'] = len(g['backups'])
+
+        total_groups = len(sorted_groups)
+        total_pages = max((total_groups + per_page - 1) // per_page, 1)
+        page = min(page, total_pages)
+        start = (page - 1) * per_page
+        page_groups = sorted_groups[start:start + per_page]
+        total_backups = sum(g['count'] for g in sorted_groups)
+
+        return jsonify({
+            'status': 'success',
+            'groups': page_groups,
+            'page': page,
+            'per_page': per_page,
+            'total_groups': total_groups,
+            'total_pages': total_pages,
+            'total_backups': total_backups,
+        })
+    except Exception as e:
+        logger.exception("Error en api_backups_grouped: %s", str(e))
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+
+@app.route('/api/backup-config', methods=['GET'])
+def api_get_backup_config():
+    """Retorna la configuración actual de respaldo y la lista de servidores origen disponibles"""
+    config = get_backup_config()
+    source_servers = []
+    targets_file = Path('/app/restore_targets.json')
+    if targets_file.exists():
+        try:
+            with open(targets_file, 'r', encoding='utf-8') as _f:
+                source_servers = [public_server(s) for s in json.load(_f).get('databases', [])]
+        except Exception:
+            pass
+    return jsonify({'status': 'success', 'config': public_backup_config(config), 'source_servers': source_servers})
+
+
+@app.route('/api/backup-config', methods=['POST'])
+def api_save_backup_config():
+    """Guarda la configuración de respaldo"""
+    import re
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify({'status': 'error', 'message': 'Cuerpo de solicitud inválido'}), 400
+
+        databases = data.get('databases', [])
+        schedule_time = data.get('schedule_time', '23:30')
+
+        if not isinstance(databases, list):
+            return jsonify({'status': 'error', 'message': 'El campo databases debe ser una lista'}), 400
+
+        if len(databases) == 0:
+            return jsonify({'status': 'error', 'message': 'Debe incluir al menos una base de datos'}), 400
+
+        if len(databases) > 50:
+            return jsonify({'status': 'error', 'message': 'Se permite un máximo de 50 bases de datos'}), 400
+
+        for db in databases:
+            if not isinstance(db, str) or not re.match(r'^[a-zA-Z0-9_\-.]+$', db):
+                return jsonify({'status': 'error', 'message': f'Nombre de base de datos inválido: {db}'}), 400
+
+        if not isinstance(schedule_time, str) or not re.match(r'^\d{2}:\d{2}$', schedule_time):
+            return jsonify({'status': 'error', 'message': 'Formato de hora inválido. Use HH:MM'}), 400
+
+        hour, minute = map(int, schedule_time.split(':'))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return jsonify({'status': 'error', 'message': 'Valores de hora inválidos'}), 400
+
+        source_db_index = data.get('source_db_index')
+        if source_db_index is not None:
+            if not isinstance(source_db_index, int) or source_db_index < 0:
+                return jsonify({'status': 'error', 'message': 'source_db_index inválido'}), 400
+
+        source_manual = data.get('source_manual')
+        if source_manual is not None:
+            if not isinstance(source_manual, dict) or not source_manual.get('host'):
+                return jsonify({'status': 'error', 'message': 'source_manual inválido: falta host'}), 400
+            import re as _re
+            host_val = str(source_manual.get('host', ''))
+            if not _re.match(r'^[\w.\-]+$', host_val):
+                return jsonify({'status': 'error', 'message': 'Host inválido'}), 400
+
+        config = get_backup_config()
+
+        if source_manual is not None:
+            # El navegador no recibe la contraseña guardada: si no envía una nueva
+            # (None), se conserva la que ya estaba en backup_config.json
+            new_password = source_manual.get('password')
+            if new_password is None:
+                previous = config.get('source_manual') or {}
+                new_password = previous.get('password', '')
+            source_manual = {
+                'host': host_val,
+                'port': source_manual.get('port', 3306),
+                'user': source_manual.get('user', ''),
+                'password': new_password,
+            }
+
+        config['databases'] = databases
+        config['schedule_time'] = schedule_time
+        config['source_db_index'] = source_db_index
+        config['source_manual'] = source_manual
+
+        BACKUP_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(BACKUP_CONFIG_FILE, 'w', encoding='utf-8') as f:
+            json.dump(config, f, indent=2, ensure_ascii=False)
+
+        logger.info("Configuración de respaldo actualizada: %d base(s), hora %s, source_db_index=%s, manual=%s",
+                    len(databases), schedule_time, source_db_index, bool(source_manual))
+        return jsonify({'status': 'success', 'message': 'Configuración guardada correctamente'})
+
+    except Exception as e:
+        logger.exception("Error al guardar configuración: %s", str(e))
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+
+def _backfill_history():
+    """Importa (una sola vez) las ejecuciones antiguas registradas en backup_mysql.log."""
+    try:
+        run_history.backfill_from_logs(
+            [FILE_BACKUP_DATA_DIR / 'legacy_backup_mysql.log', LOG_FILE], logger=logger)
+    except Exception as e:
+        logger.warning("[historial] No se pudo importar el historial anterior: %s", e)
+
+
 if __name__ == '__main__':
+    threading.Thread(target=_backfill_history, daemon=True, name='history-backfill').start()
+    start_file_backup_scheduler()
     app.run(host='0.0.0.0', port=5000, debug=False)

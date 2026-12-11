@@ -28,3 +28,6 @@ Thumbs.db
 
 # Variables de entorno locales
 .env
+
+# Datos del backup de archivos (incluye contraseñas SSH)
+data/

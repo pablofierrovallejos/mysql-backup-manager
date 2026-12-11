@@ -27,6 +27,10 @@ echo "✓ Python encontrado: $(python --version)"
 # Crear directorio de backups si no existe
 mkdir -p /app/backups
 
+# Crear directorios de grabaciones si no existen (para cuando no están montados)
+mkdir -p /home/pablo/recordings
+mkdir -p /mnt/recordings
+
 # Crear archivos de log si no existen
 touch /app/backup_mysql.log
 touch /var/log/cron.log

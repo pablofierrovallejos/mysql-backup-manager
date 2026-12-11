@@ -8,32 +8,76 @@ import os
 import subprocess
 import datetime
 import logging
+import sys
 import json
 from pathlib import Path
 
-# Configuración de logging
+import run_history
+
+# Logging: stdout sin buffer + archivo absoluto -> visible en docker logs
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('backup_mysql.log'),
-        logging.StreamHandler()
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler('/app/backup_mysql.log'),
     ]
 )
 
-# Configuración de la base de datos
-DB_HOST = '35.209.63.29'
-DB_PORT = '9090'
-DB_USER = 'root'
-DB_PASSWORD = 'sasa'
-DATABASES = ['db_springboot_cloud', 'gastos_db', 'ruleta_db', 'traking']
+# Configuración de la base de datos: leída desde variables de entorno.
+# Soporta dos nombres (MYSQL_* tiene prioridad sobre DB_* para compatibilidad
+# con distintos entornos; docker-compose.yml usa DB_HOST/DB_PORT/DB_USER/DB_PASSWORD).
+DB_HOST     = os.environ.get('MYSQL_HOST')     or os.environ.get('DB_HOST',     '127.0.0.1')
+DB_PORT     = os.environ.get('MYSQL_PORT')     or os.environ.get('DB_PORT',     '3306')
+DB_USER     = os.environ.get('MYSQL_USER')     or os.environ.get('DB_USER',     'root')
+DB_PASSWORD = os.environ.get('MYSQL_PASSWORD') or os.environ.get('DB_PASSWORD', '')
+# MYSQL_DATABASES puede ser "db1,db2,db3"; si no está definida se usa la lista por defecto
+_dbs_env = os.environ.get('MYSQL_DATABASES', '')
+DATABASES = [d.strip() for d in _dbs_env.split(',') if d.strip()] or \
+            ['db_springboot_cloud', 'gastos_db', 'ruleta_db', 'traking', 'telegram_bot']
 
-# Directorio para guardar los backups
-BACKUP_DIR = Path('backups')
-BACKUP_DIR.mkdir(exist_ok=True)
+RETENTION_DAYS = int(os.environ.get('BACKUP_RETENTION_DAYS', os.environ.get('RETENTION_DAYS', 30)))
 
-# Días de retención de backups (opcional)
-RETENTION_DAYS = 30
+# Override con selección guardada desde la UI (backup_config.json + restore_targets.json)
+# La configuración vive en el volumen persistente APP_DATA_DIR; /app es la ubicación anterior
+_cfg_file     = Path(os.environ.get('APP_DATA_DIR', '/app/data')) / 'backup_config.json'
+if not _cfg_file.exists():
+    _cfg_file = Path('/app/backup_config.json')
+_targets_file = Path('/app/restore_targets.json')
+if _cfg_file.exists() and _targets_file.exists():
+    try:
+        with open(_cfg_file, 'r', encoding='utf-8') as _f:
+            _saved = json.load(_f)
+        _idx = _saved.get('source_db_index')
+        _manual = _saved.get('source_manual')
+        if _manual and _manual.get('host'):
+            # Entrada manual tiene prioridad sobre el índice
+            DB_HOST     = _manual.get('host', DB_HOST)
+            DB_PORT     = str(_manual.get('port', DB_PORT))
+            DB_USER     = _manual.get('user', DB_USER)
+            DB_PASSWORD = _manual.get('password', DB_PASSWORD)
+        elif _idx is not None:
+            with open(_targets_file, 'r', encoding='utf-8') as _f:
+                _sources = json.load(_f).get('databases', [])
+            if 0 <= int(_idx) < len(_sources):
+                _src = _sources[int(_idx)]
+                DB_HOST     = _src.get('host', DB_HOST)
+                DB_PORT     = str(_src.get('port', DB_PORT))
+                DB_USER     = _src.get('user', DB_USER)
+                DB_PASSWORD = _src.get('password', DB_PASSWORD)
+        if 'databases' in _saved and _saved['databases']:
+            DATABASES = _saved['databases']
+    except Exception as _e:
+        logging.warning(f"No se pudo aplicar configuración guardada: {_e}")
+
+
+# Directorio para guardar los backups: subcarpeta por host de origen
+BACKUP_DIR = Path('/app/backups') / DB_HOST
+BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+
+logging.info(f"[init] BACKUP_DIR={BACKUP_DIR.resolve()}  RETENTION_DAYS={RETENTION_DAYS}")
+logging.info(f"[init] Host MySQL: {DB_HOST}:{DB_PORT}  Usuario: {DB_USER}")
+logging.info(f"[init] Bases de datos: {DATABASES}")
 
 
 def create_backup(database_name):
@@ -44,16 +88,20 @@ def create_backup(database_name):
         database_name (str): Nombre de la base de datos a respaldar
         
     Returns:
-        bool: True si el backup fue exitoso, False en caso contrario
+        dict: resultado {'name', 'status': 'ok'|'error', 'detail', 'size', 'file'}
     """
+    result_info = {'name': database_name, 'status': 'error', 'detail': '', 'size': None, 'file': None}
+    backup_path = None
     try:
         # Generar nombre del archivo con fecha y hora
         timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
         backup_filename = f"{database_name}_{timestamp}.sql"
         backup_path = BACKUP_DIR / backup_filename
-        
+
         logging.info(f"Iniciando backup de {database_name}...")
-        
+        logging.info(f"[cmd] Directorio destino: {BACKUP_DIR} (existe={BACKUP_DIR.exists()})")
+        logging.info(f"[cmd] Archivo destino: {backup_path}")
+
         # Comando mysqldump con todos los objetos de la base de datos
         cmd = [
             'mysqldump',
@@ -70,6 +118,10 @@ def create_backup(database_name):
             '--databases',          # Usar formato --databases para incluir CREATE DATABASE
             database_name
         ]
+
+        # Log del comando sin password
+        cmd_safe = [c if not c.startswith('--password') else '--password=***' for c in cmd]
+        logging.info(f"[cmd] Ejecutando: {' '.join(cmd_safe)}")
         
         # Ejecutar el comando y guardar el resultado
         with open(backup_path, 'w', encoding='utf-8') as backup_file:
@@ -87,19 +139,29 @@ def create_backup(database_name):
             logging.info(f"✓ Backup completado: {backup_filename} ({size_mb:.2f} MB)")
             
             # Comprimir el archivo (opcional)
-            compress_backup(backup_path)
-            
-            return True
+            final_path = compress_backup(backup_path) or backup_path
+            result_info.update(status='ok', detail='Respaldo completado', file=final_path.name,
+                               size=final_path.stat().st_size if final_path.exists() else None)
+            return result_info
         else:
             logging.error(f"✗ El archivo de backup está vacío: {backup_filename}")
-            return False
-            
+            result_info['detail'] = 'El archivo de backup quedó vacío'
+
     except subprocess.CalledProcessError as e:
         logging.error(f"✗ Error al crear backup de {database_name}: {e.stderr}")
-        return False
+        result_info['detail'] = (e.stderr or '').strip().splitlines()[0] if (e.stderr or '').strip() else f'mysqldump terminó con código {e.returncode}'
     except Exception as e:
         logging.error(f"✗ Error inesperado al respaldar {database_name}: {str(e)}")
-        return False
+        result_info['detail'] = str(e)
+
+    # Un dump fallido deja un .sql parcial o vacío: no debe quedar entre los respaldos
+    if backup_path is not None and backup_path.exists():
+        try:
+            backup_path.unlink()
+            logging.info(f"  Eliminado archivo parcial: {backup_path.name}")
+        except OSError as e:
+            logging.warning(f"  No se pudo eliminar el archivo parcial {backup_path.name}: {e}")
+    return result_info
 
 
 def compress_backup(backup_path):
@@ -124,9 +186,11 @@ def compress_backup(backup_path):
         
         size_mb = gz_path.stat().st_size / (1024 * 1024)
         logging.info(f"  Archivo comprimido: {gz_path.name} ({size_mb:.2f} MB)")
-        
+        return gz_path
+
     except Exception as e:
         logging.warning(f"  No se pudo comprimir el archivo: {str(e)}")
+        return None
 
 
 def cleanup_old_backups():
@@ -162,19 +226,27 @@ def main():
     """
     Función principal que ejecuta el proceso de backup
     """
+    started = datetime.datetime.now()
+    run_id = run_history.new_run_id('db', started)
+    run_log_handler = None
+    try:
+        run_history.RUN_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        run_log_handler = logging.FileHandler(run_history.run_log_path(run_id), encoding='utf-8')
+        run_log_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+        logging.getLogger().addHandler(run_log_handler)
+    except Exception as e:
+        logging.warning(f"No se pudo crear el log de la ejecución: {e}")
+
     logging.info("="*60)
     logging.info("INICIO DEL PROCESO DE BACKUP")
+    logging.info(f"Host MySQL: {DB_HOST}:{DB_PORT}  Usuario: {DB_USER}")
+    logging.info(f"Bases de datos a respaldar: {DATABASES}")
     logging.info("="*60)
     
-    success_count = 0
-    failed_count = 0
-    
     # Realizar backup de cada base de datos
-    for database in DATABASES:
-        if create_backup(database):
-            success_count += 1
-        else:
-            failed_count += 1
+    results = [create_backup(database) for database in DATABASES]
+    success_count = sum(1 for r in results if r['status'] == 'ok')
+    failed_count = len(results) - success_count
     
     # Limpiar backups antiguos
     cleanup_old_backups()
@@ -184,22 +256,56 @@ def main():
     logging.info(f"RESUMEN: {success_count} exitosos, {failed_count} fallidos")
     logging.info("="*60)
     
-    # Guardar estado en archivo JSON para monitoreo web
+    finished = datetime.datetime.now()
+    status = run_history.classify(success_count, failed_count)
+
+    # Guardar estado en archivo JSON para monitoreo web (en el volumen persistente)
     status_data = {
-        'timestamp': datetime.datetime.now().isoformat(),
+        'timestamp': finished.isoformat(),
         'success_count': success_count,
         'failed_count': failed_count,
         'total_databases': len(DATABASES),
-        'status': 'success' if failed_count == 0 else 'error',
-        'databases': DATABASES
+        'status': status,
+        'databases': DATABASES,
+        'results': results,
+        'host': f'{DB_HOST}:{DB_PORT}',
+        'run_id': run_id,
     }
-    
     try:
-        with open('backup_status.json', 'w') as f:
-            json.dump(status_data, f, indent=2)
+        status_file = run_history.DATA_DIR / 'backup_status.json'
+        status_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(status_file, 'w', encoding='utf-8') as f:
+            json.dump(status_data, f, indent=2, ensure_ascii=False)
     except Exception as e:
         logging.warning(f"No se pudo guardar el archivo de estado: {str(e)}")
-    
+
+    # Registrar la ejecución en el historial
+    if run_log_handler is not None:
+        logging.getLogger().removeHandler(run_log_handler)
+        run_log_handler.close()
+    try:
+        log_text = run_history.read_run_log(run_id)
+        if log_text is not None:
+            run_history.write_run_log(run_id, log_text)   # ocultar posibles contraseñas
+        run_history.append_run({
+            'id': run_id,
+            'kind': 'db',
+            'name': 'Backup de bases de datos',
+            'trigger': os.environ.get('BACKUP_TRIGGER', 'desconocido'),
+            'started_at': started.isoformat(timespec='seconds'),
+            'finished_at': finished.isoformat(timespec='seconds'),
+            'duration_s': round((finished - started).total_seconds(), 1),
+            'status': status,
+            'summary': f'{success_count} de {len(results)} bases respaldadas',
+            'source': f'{DB_HOST}:{DB_PORT}',
+            'destination': str(BACKUP_DIR),
+            'items': results,
+            'bytes': sum(r.get('size') or 0 for r in results),
+            'log': log_text is not None,
+        })
+    except Exception as e:
+        logging.warning(f"No se pudo registrar la ejecución en el historial: {e}")
+
     # Retornar código de salida
     return 0 if failed_count == 0 else 1
 

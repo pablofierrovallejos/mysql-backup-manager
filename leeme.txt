@@ -12,8 +12,8 @@ docker exec mysql-backup cat /var/log/cron.log      # 8. Ver logs de cron
 
 
 
-docker build -t 96552333aa/cron-mysql-cloud:latest .
-docker push 96552333aa/cron-mysql-cloud:latest
+docker build -t 96552333aa/cron-mysql-cloud:v4 .
+docker push 96552333aa/cron-mysql-cloud:v4
 
 docker-compose down         # Detener contenedor
 docker-compose pull

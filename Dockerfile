@@ -12,10 +12,10 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Instalar dependencias Python
-RUN pip install --no-cache-dir flask schedule
+RUN pip install --no-cache-dir flask schedule paramiko==5.1.0
 
 # Configurar zona horaria (ajustar según necesidad)
-ENV TZ=America/Mexico_City
+ENV TZ=America/Santiago
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 
 # Crear directorio de trabajo
@@ -25,11 +25,15 @@ WORKDIR /app
 COPY backup_mysql.py /app/
 COPY web_monitor.py /app/
 COPY scheduler.py /app/
+COPY file_backup.py /app/
+COPY run_history.py /app/
 COPY restore_targets.json /app/
+COPY templates/ /app/templates/
+COPY static/ /app/static/
 COPY entrypoint.sh /entrypoint.sh
 
 # Crear directorio para backups
-RUN mkdir -p /app/backups
+RUN mkdir -p /app/backups /app/data
 
 # Crear directorio para logs y backups
 RUN mkdir -p /app/backups && \

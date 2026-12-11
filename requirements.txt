@@ -6,6 +6,9 @@ flask==3.0.0
 # Schedule para programar tareas sin cron
 schedule==1.2.0
 
+# SSH/SFTP para el backup de archivos entre hosts
+paramiko==5.1.0
+
 # NOTA: Los siguientes módulos son de la biblioteca estándar de Python (no requieren instalación):
 # - os
 # - subprocess

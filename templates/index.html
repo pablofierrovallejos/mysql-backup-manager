@@ -1,0 +1,774 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Backup Monitor · MySQL</title>
+    <script>
+        // Aplicar el tema antes de pintar para evitar parpadeo
+        (function () {
+            try {
+                var t = localStorage.getItem('theme');
+                if (!t) t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+                document.documentElement.setAttribute('data-theme', t);
+            } catch (e) { document.documentElement.setAttribute('data-theme', 'light'); }
+        })();
+    </script>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234f46e5' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cellipse cx='12' cy='5' rx='9' ry='3'/%3E%3Cpath d='M21 12c0 1.66-4 3-9 3s-9-1.34-9-3'/%3E%3Cpath d='M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5'/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=11">
+    <script src="{{ url_for('static', filename='script.js') }}?v=11" defer></script>
+</head>
+<body>
+    <!-- Sprite de iconos (trazos estilo Feather, licencia MIT) -->
+    <svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+        <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></symbol>
+        <symbol id="i-refresh" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></symbol>
+        <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></symbol>
+        <symbol id="i-video" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></symbol>
+        <symbol id="i-sliders" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></symbol>
+        <symbol id="i-archive" viewBox="0 0 24 24"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></symbol>
+        <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
+        <symbol id="i-hard-drive" viewBox="0 0 24 24"><line x1="22" y1="12" x2="2" y2="12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/></symbol>
+        <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></symbol>
+        <symbol id="i-check-circle" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></symbol>
+        <symbol id="i-x-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></symbol>
+        <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></symbol>
+        <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></symbol>
+        <symbol id="i-x" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></symbol>
+        <symbol id="i-trash" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></symbol>
+        <symbol id="i-restore" viewBox="0 0 24 24"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></symbol>
+        <symbol id="i-chevron-right" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></symbol>
+        <symbol id="i-chevron-left" viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></symbol>
+        <symbol id="i-chevrons-left" viewBox="0 0 24 24"><polyline points="11 17 6 12 11 7"/><polyline points="18 17 13 12 18 7"/></symbol>
+        <symbol id="i-chevrons-right" viewBox="0 0 24 24"><polyline points="13 17 18 12 13 7"/><polyline points="6 17 11 12 6 7"/></symbol>
+        <symbol id="i-server" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></symbol>
+        <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></symbol>
+        <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></symbol>
+        <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
+        <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></symbol>
+        <symbol id="i-plus" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></symbol>
+        <symbol id="i-save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></symbol>
+        <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></symbol>
+        <symbol id="i-folder" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></symbol>
+        <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></symbol>
+        <symbol id="i-package" viewBox="0 0 24 24"><line x1="16.5" y1="9.4" x2="7.5" y2="4.21"/><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></symbol>
+        <symbol id="i-terminal" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></symbol>
+        <symbol id="i-inbox" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></symbol>
+        <symbol id="i-arrow-right" viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></symbol>
+        <symbol id="i-edit" viewBox="0 0 24 24"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></symbol>
+        <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+        <symbol id="i-zap" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></symbol>
+        <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></symbol>
+        <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+        <symbol id="i-list" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></symbol>
+        <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></symbol>
+        <symbol id="i-table" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="12" y1="3" x2="12" y2="21"/></symbol>
+    </svg>
+
+    <!-- ============ Barra superior ============ -->
+    <header class="topbar">
+        <div class="topbar-inner">
+            <div class="brand">
+                <div class="brand-mark"><svg class="icon"><use href="#i-database"/></svg></div>
+                <div>
+                    <div class="brand-title">Backup Monitor</div>
+                    <div class="brand-sub">Respaldo y restauración MySQL</div>
+                </div>
+            </div>
+
+            <div class="topbar-right">
+                <div id="liveIndicator" class="live-indicator" title="Los datos se actualizan automáticamente en segundo plano">
+                    <span class="live-dot"></span>
+                    <span class="live-label" id="lastUpdatedLabel">Actualizado ahora</span>
+                </div>
+                <button id="themeToggle" class="icon-btn theme-toggle" type="button" title="Cambiar tema claro / oscuro" aria-label="Cambiar tema">
+                    <svg class="icon icon-moon"><use href="#i-moon"/></svg>
+                    <svg class="icon icon-sun"><use href="#i-sun"/></svg>
+                </button>
+                {% if logged_username %}
+                <span class="topbar-divider"></span>
+                <div class="user-chip" title="Sesión iniciada como {{ logged_username }}">
+                    <span class="avatar">{{ logged_username[:1] }}</span>
+                    <span class="user-name">{{ logged_username }}</span>
+                </div>
+                <form method="post" action="{{ url_for('logout') }}">
+                    <button type="submit" class="icon-btn" title="Cerrar sesión" aria-label="Cerrar sesión">
+                        <svg class="icon"><use href="#i-logout"/></svg>
+                    </button>
+                </form>
+                {% endif %}
+            </div>
+        </div>
+    </header>
+
+    <main class="page">
+        <!-- ============ Encabezado de página + acciones ============ -->
+        <div class="page-header">
+            <div>
+                <h1>Panel de respaldos</h1>
+                <p>Estado de los respaldos de bases de datos y restauración en servidores destino.</p>
+            </div>
+            <div class="page-actions">
+                <button id="refreshBtn" class="btn btn-secondary" type="button" onclick="refreshPage()">
+                    <svg class="icon"><use href="#i-refresh"/></svg><span>Actualizar</span>
+                </button>
+                <button id="filesBtn" class="btn btn-secondary" type="button" onclick="openFilesModal()">
+                    <svg class="icon"><use href="#i-copy"/></svg><span>Backup archivos</span><span class="activity-dot" hidden></span>
+                </button>
+                <button class="btn btn-secondary" type="button" onclick="openHistoryModal()">
+                    <svg class="icon"><use href="#i-list"/></svg><span>Historial</span>
+                </button>
+                <button class="btn btn-secondary" type="button" onclick="openConfigModal()">
+                    <svg class="icon"><use href="#i-sliders"/></svg><span>Configuración</span>
+                </button>
+                <button id="backupBtn" class="btn btn-primary" type="button" onclick="runBackupNow()">
+                    <svg class="icon"><use href="#i-play"/></svg><span>Ejecutar backup</span>
+                </button>
+            </div>
+        </div>
+
+        <!-- ============ KPIs ============ -->
+        <section class="kpis" aria-label="Resumen">
+            <div class="kpi">
+                <div class="kpi-icon"><svg class="icon"><use href="#i-archive"/></svg></div>
+                <div class="kpi-body">
+                    <div class="kpi-label">Total de backups</div>
+                    <div class="kpi-value" id="statTotal">{{ stats.total }}</div>
+                </div>
+            </div>
+            <div class="kpi">
+                <div class="kpi-icon kpi-icon--info"><svg class="icon"><use href="#i-clock"/></svg></div>
+                <div class="kpi-body">
+                    <div class="kpi-label">Último backup</div>
+                    <div class="kpi-value kpi-value--md" id="statLastBackup">{{ stats.last_backup }}</div>
+                </div>
+            </div>
+            <div class="kpi">
+                <div class="kpi-icon kpi-icon--warning"><svg class="icon"><use href="#i-hard-drive"/></svg></div>
+                <div class="kpi-body">
+                    <div class="kpi-label">Espacio usado</div>
+                    <div class="kpi-value" id="statTotalSize">{{ stats.total_size }}</div>
+                </div>
+            </div>
+            {% set st = stats.last_status %}
+            {% set sd = stats.last_status_detail or {} %}
+            {% set st_meta = {'success': ('Exitoso', 'badge-success', 'kpi-icon--success'),
+                              'partial': ('Parcial', 'badge-warning', 'kpi-icon--warning'),
+                              'error': ('Falló', 'badge-danger', 'kpi-icon--danger')}.get(st, ('Sin datos', '', 'kpi-icon--neutral')) %}
+            <button type="button" class="kpi kpi--clickable" onclick="openHistoryFromStatus()" title="Ver el detalle en el historial">
+                <div id="statStatusIcon" class="kpi-icon {{ st_meta[2] }}">
+                    <svg class="icon"><use href="#i-shield"/></svg>
+                </div>
+                <div class="kpi-body">
+                    <div class="kpi-label">Estado del último backup</div>
+                    <div style="padding-top:3px;">
+                        <span id="statStatus" class="badge badge-lg {{ st_meta[1] }}">{{ st_meta[0] }}</span>
+                    </div>
+                    <div id="statStatusDetail" class="kpi-sub">
+                        {%- if sd.total -%}
+                            {{ sd.ok }} de {{ sd.total }} bases OK
+                            {%- if sd.failed_items %} · falló {{ sd.failed_items | map(attribute='name') | join(', ') }}{% endif -%}
+                        {%- endif -%}
+                    </div>
+                </div>
+                <svg class="icon kpi-chevron"><use href="#i-chevron-right"/></svg>
+            </button>
+        </section>
+
+        <!-- ============ Backups por día ============ -->
+        <section class="card">
+            <div class="card-header">
+                <div>
+                    <h2><svg class="icon"><use href="#i-calendar"/></svg>Backups por día</h2>
+                    <div class="card-sub" id="backupsSummary">Cargando…</div>
+                </div>
+            </div>
+
+            <div id="bulkActions" class="bulk-bar">
+                <span><strong id="selectedCount">0</strong> backup(s) seleccionado(s)</span>
+                <div class="bulk-bar-actions">
+                    <button class="btn btn-sm btn-ghost" type="button" onclick="clearSelection()">Limpiar selección</button>
+                    <button class="btn btn-sm btn-danger" type="button" onclick="deleteSelectedBackups()">
+                        <svg class="icon"><use href="#i-trash"/></svg><span>Eliminar seleccionados</span>
+                    </button>
+                </div>
+            </div>
+
+            <div id="backupsContainer" class="table-wrap">
+                <table class="data-table">
+                    <tbody>
+                        <tr class="skeleton-row"><td><div class="skeleton" style="width:70%"></div></td></tr>
+                        <tr class="skeleton-row"><td><div class="skeleton" style="width:55%"></div></td></tr>
+                        <tr class="skeleton-row"><td><div class="skeleton" style="width:62%"></div></td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <div id="backupsPagination"></div>
+        </section>
+
+        <!-- ============ Servidores de restauración ============ -->
+        <section class="card">
+            <div class="card-header">
+                <div>
+                    <h2><svg class="icon"><use href="#i-server"/></svg>Servidores de restauración</h2>
+                    <div class="card-sub">Destinos configurados en <code>restore_targets.json</code></div>
+                </div>
+            </div>
+            <div id="targetCardsContainer" class="server-grid">
+                <div class="skeleton skeleton-card"></div>
+                <div class="skeleton skeleton-card"></div>
+                <div class="skeleton skeleton-card"></div>
+            </div>
+        </section>
+
+        <footer class="page-footer">
+            Última actualización: <span id="lastUpdateFull">{{ current_time }}</span>
+            · Actualización automática cada 30 s, sin recargar la página
+        </footer>
+    </main>
+
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+    <!-- ============ Modal: Restaurar backup (desde fila) ============ -->
+    <div id="restoreModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="restoreModalTitle">
+        <div class="modal-dialog">
+            <div class="modal-header">
+                <div class="modal-icon"><svg class="icon"><use href="#i-restore"/></svg></div>
+                <div class="modal-heading">
+                    <h2 id="restoreModalTitle">Restaurar backup</h2>
+                    <p>Restaura este respaldo en uno de los servidores destino.</p>
+                </div>
+                <button class="icon-btn modal-close" type="button" onclick="closeRestoreModal()" aria-label="Cerrar">
+                    <svg class="icon"><use href="#i-x"/></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <div class="info-panel" style="margin-bottom:18px;">
+                    <dl class="detail-list">
+                        <dt>Archivo</dt><dd class="mono" id="backupFilename"></dd>
+                        <dt>Base de datos</dt><dd id="originalDatabase"></dd>
+                    </dl>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="targetServer">Servidor destino</label>
+                    <select id="targetServer" class="form-control" onchange="updateTargetInfo()">
+                        <option value="">Cargando…</option>
+                    </select>
+                    <div id="targetInfo" class="info-panel mt" hidden></div>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="targetDatabase">Base de datos destino</label>
+                    <input type="text" id="targetDatabase" class="form-control" placeholder="Nombre de la base de datos" autocomplete="off" />
+                    <span class="form-hint">Si la base de datos existe, será eliminada y recreada.</span>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" type="button" onclick="closeRestoreModal()">Cancelar</button>
+                <button id="restoreSubmitBtn" class="btn btn-primary" type="button" onclick="executeRestore()">
+                    <svg class="icon"><use href="#i-restore"/></svg><span>Restaurar</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============ Modal: Restaurar BDD (desde tarjeta de servidor) ============ -->
+    <div id="targetRestoreModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="targetRestoreTitle">
+        <div class="modal-dialog">
+            <div class="modal-header">
+                <div class="modal-icon modal-icon--info"><svg class="icon"><use href="#i-server"/></svg></div>
+                <div class="modal-heading">
+                    <h2 id="targetRestoreTitle">Restaurar base de datos</h2>
+                    <p>Selecciona un respaldo y la base de datos destino.</p>
+                </div>
+                <button class="icon-btn modal-close" type="button" onclick="closeTargetRestoreModal()" aria-label="Cerrar">
+                    <svg class="icon"><use href="#i-x"/></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label class="form-label">Servidor destino</label>
+                    <div id="targetServerInfo" class="info-panel"></div>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="selectBackupFile">Backup a restaurar</label>
+                    <select id="selectBackupFile" class="form-control" onchange="onBackupFileSelected()">
+                        <option value="">Seleccione un archivo de backup…</option>
+                    </select>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="targetDatabaseName">Base de datos destino</label>
+                    <input type="text" id="targetDatabaseName" class="form-control" placeholder="Ej: mi_base_de_datos" autocomplete="off" />
+                </div>
+
+                <div class="form-group">
+                    <label class="check-card" for="truncateBeforeRestore">
+                        <input type="checkbox" id="truncateBeforeRestore" checked />
+                        <div>
+                            <strong>Eliminar y recrear la base de datos antes de restaurar</strong>
+                            <span>Marcado: restauración limpia (DROP + CREATE). Desmarcado: el backup se carga sobre la base de datos existente.</span>
+                        </div>
+                    </label>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" type="button" onclick="closeTargetRestoreModal()">Cancelar</button>
+                <button id="targetRestoreSubmitBtn" class="btn btn-primary" type="button" onclick="executeTargetRestore()">
+                    <svg class="icon"><use href="#i-restore"/></svg><span>Restaurar BDD</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============ Modal: Resumen de restauración ============ -->
+    <div id="restoreSummaryModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="restoreSummaryTitle">
+        <div class="modal-dialog modal-dialog--lg">
+            <div class="modal-header">
+                <div class="modal-icon modal-icon--success"><svg class="icon"><use href="#i-check-circle"/></svg></div>
+                <div class="modal-heading">
+                    <h2 id="restoreSummaryTitle">Restauración completada</h2>
+                    <p>Registros por tabla en la base de datos restaurada.</p>
+                </div>
+                <button class="icon-btn modal-close" type="button" onclick="closeRestoreSummaryModal()" aria-label="Cerrar">
+                    <svg class="icon"><use href="#i-x"/></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <div id="restoreSummaryInfo" class="info-panel" style="margin-bottom:16px;"></div>
+                <div id="restoreSummaryTable"></div>
+            </div>
+            <div class="modal-footer">
+                <span id="restoreSummaryTotal" class="footer-note"></span>
+                <button class="btn btn-secondary" type="button" onclick="closeRestoreSummaryModal()">Cerrar</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============ Modal: Progreso del backup manual ============ -->
+    <div id="backupProgressModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="backupProgressTitle">
+        <div class="modal-dialog modal-dialog--lg">
+            <div class="modal-header">
+                <div id="backupProgressIcon" class="modal-icon"><svg class="icon"><use href="#i-terminal"/></svg></div>
+                <div class="modal-heading">
+                    <h2 id="backupProgressTitle">Ejecutando backup…</h2>
+                    <p id="backupProgressStatus">Iniciando proceso de respaldo…</p>
+                </div>
+                <button class="icon-btn modal-close" id="backupProgressClose" type="button" onclick="closeBackupProgressModal()" aria-label="Cerrar">
+                    <svg class="icon"><use href="#i-x"/></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <div id="backupProgressBarWrap" class="progress indeterminate">
+                    <div id="backupProgressBar" class="progress-bar"></div>
+                </div>
+                <div id="backupProgressLog" class="terminal"></div>
+            </div>
+            <div class="modal-footer" id="backupProgressFooter">
+                <button id="backupProgressDismiss" class="btn btn-secondary" type="button" onclick="closeBackupProgressModal()">Cerrar</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============ Modal: Configuración de respaldo ============ -->
+    <div id="configModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="configModalTitle">
+        <div class="modal-dialog">
+            <div class="modal-header">
+                <div class="modal-icon modal-icon--neutral"><svg class="icon"><use href="#i-sliders"/></svg></div>
+                <div class="modal-heading">
+                    <h2 id="configModalTitle">Configuración de respaldo</h2>
+                    <p>Servidor de origen, horario y bases de datos a respaldar.</p>
+                </div>
+                <button class="icon-btn modal-close" type="button" onclick="closeConfigModal()" aria-label="Cerrar">
+                    <svg class="icon"><use href="#i-x"/></svg>
+                </button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label class="form-label" for="configSourceServer">Servidor MySQL de origen</label>
+                    <select id="configSourceServer" class="form-control" onchange="updateSourceServerInfo()">
+                        <option value="">Usar variable de entorno (DB_HOST)</option>
+                        <option value="__manual__">Ingresar manualmente…</option>
+                    </select>
+                    <div id="configSourceServerInfo" class="info-panel mt" hidden></div>
+
+                    <div id="configManualHost" class="manual-box" hidden>
+                        <div class="form-row form-row--host form-group">
+                            <div>
+                                <label class="form-label" for="manualHost">Host / IP</label>
+                                <input type="text" id="manualHost" class="form-control" placeholder="ej: 10.0.0.15" autocomplete="off" />
+                            </div>
+                            <div>
+                                <label class="form-label" for="manualPort">Puerto</label>
+                                <input type="number" id="manualPort" class="form-control" placeholder="3306" value="3306" />
+                            </div>
+                        </div>
+                        <div class="form-row form-group">
+                            <div>
+                                <label class="form-label" for="manualUser">Usuario</label>
+                                <input type="text" id="manualUser" class="form-control" placeholder="root" autocomplete="off" />
+                            </div>
+                            <div>
+                                <label class="form-label" for="manualPassword">Contraseña</label>
+                                <input type="password" id="manualPassword" class="form-control" placeholder="••••••" autocomplete="new-password" />
+                            </div>
+                        </div>
+                        <span id="manualPasswordHint" class="form-hint" hidden>Hay una contraseña guardada. Déjala vacía para mantenerla o escribe una nueva para reemplazarla.</span>
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="configScheduleTime">Hora del respaldo programado</label>
+                    <input type="time" id="configScheduleTime" class="form-control" style="max-width:180px;" />
+                    <span class="form-hint">El scheduler detecta el cambio en su próximo ciclo (≤ 1 minuto).</span>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label" for="newDatabaseInput">Bases de datos a respaldar</label>
+                    <div id="configDatabaseList" class="chip-box"></div>
+                    <div class="input-group">
+                        <input type="text" id="newDatabaseInput" class="form-control" placeholder="Nombre de la base de datos" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();addDatabase();}" />
+                        <button class="btn btn-secondary" type="button" onclick="addDatabase()">
+                            <svg class="icon"><use href="#i-plus"/></svg><span>Agregar</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" type="button" onclick="closeConfigModal()">Cancelar</button>
+                <button id="saveConfigBtn" class="btn btn-primary" type="button" onclick="saveConfig()">
+                    <svg class="icon"><use href="#i-save"/></svg><span>Guardar</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============ Modal: Backup de archivos ============ -->
+    <div id="filesModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="filesModalTitle">
+        <div class="modal-dialog modal-dialog--xl">
+            <div class="modal-header">
+                <div class="modal-icon modal-icon--rose"><svg class="icon"><use href="#i-copy"/></svg></div>
+                <div class="modal-heading">
+                    <h2 id="filesModalTitle">Backup de archivos</h2>
+                    <p>Copia o mueve archivos entre hosts, manualmente o todos los días a una hora.</p>
+                </div>
+                <button class="icon-btn modal-close" type="button" onclick="closeFilesModal()" aria-label="Cerrar">
+                    <svg class="icon"><use href="#i-x"/></svg>
+                </button>
+            </div>
+
+            <div class="tabs" role="tablist">
+                <button class="tab is-active" type="button" role="tab" data-fb-tab="tasks">
+                    <svg class="icon"><use href="#i-calendar"/></svg>Tareas <span class="tab-count" id="fbTasksCount">0</span>
+                </button>
+                <button class="tab" type="button" role="tab" data-fb-tab="hosts">
+                    <svg class="icon"><use href="#i-server"/></svg>Hosts <span class="tab-count" id="fbHostsCount">0</span>
+                </button>
+            </div>
+
+            <div class="modal-body">
+                <div id="fbPersistWarn" class="callout callout--warning" hidden>
+                    <svg class="icon"><use href="#i-alert"/></svg>
+                    <div>La carpeta de datos <code id="fbDataDir">/app/data</code> no está montada como volumen: las tareas y hosts se perderán al recrear el contenedor.</div>
+                </div>
+
+                <!-- Ejecución en curso / última ejecución -->
+                <div id="fbJobPanel" class="job-panel" hidden>
+                    <div class="job-head">
+                        <div style="min-width:0;">
+                            <strong id="fbJobTitle">Tarea</strong>
+                            <div id="fbJobSub" class="muted" style="font-size:12.5px;"></div>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:8px;">
+                            <span id="fbJobBadge" class="badge"></span>
+                            <button id="fbJobCancel" class="btn btn-sm btn-secondary" type="button" onclick="fbCancelJob()">
+                                <svg class="icon"><use href="#i-stop"/></svg><span>Cancelar</span>
+                            </button>
+                            <button id="fbJobHistory" class="btn btn-sm btn-secondary" type="button" onclick="fbOpenJobHistory()" hidden>
+                                <svg class="icon"><use href="#i-list"/></svg><span>Ver log</span>
+                            </button>
+                            <button id="fbJobDismiss" class="icon-btn icon-btn-sm" type="button" onclick="fbDismissJob()" title="Ocultar" aria-label="Ocultar">
+                                <svg class="icon"><use href="#i-x"/></svg>
+                            </button>
+                        </div>
+                    </div>
+                    <div id="fbJobProgress" class="progress">
+                        <div id="fbJobBar" class="progress-bar"></div>
+                    </div>
+                    <div class="job-meta">
+                        <span id="fbJobCounts"></span>
+                        <span id="fbJobSpeed"></span>
+                    </div>
+                    <div id="fbJobCurrent" class="activity"></div>
+                    <div id="fbJobLog" class="terminal terminal--compact"></div>
+                </div>
+
+                <!-- Vista: lista de tareas -->
+                <div id="fbViewTasks" class="fb-view">
+                    <div class="fb-toolbar">
+                        <span class="muted">Cada tarea toma un origen (ruta o patrón) y lo copia o mueve a una carpeta destino.</span>
+                        <button class="btn btn-primary btn-sm" type="button" onclick="fbNewTask()">
+                            <svg class="icon"><use href="#i-plus"/></svg><span>Nueva tarea</span>
+                        </button>
+                    </div>
+                    <div id="fbTaskList" class="fb-list"></div>
+                </div>
+
+                <!-- Vista: editor de tarea -->
+                <div id="fbViewTaskEdit" class="fb-view" hidden>
+                    <input type="hidden" id="fbTaskId">
+                    <div class="form-group">
+                        <label class="form-label" for="fbTaskName">Nombre de la tarea</label>
+                        <input type="text" id="fbTaskName" class="form-control" placeholder="Ej: Grabaciones a la unidad de red" autocomplete="off" maxlength="80">
+                    </div>
+
+                    <div class="fb-endpoints">
+                        <div class="fb-endpoint">
+                            <div class="fb-endpoint-title"><span class="step">1</span>Origen</div>
+                            <div class="form-group">
+                                <label class="form-label" for="fbSrcHost">Host</label>
+                                <select id="fbSrcHost" class="form-control fb-host-select"></select>
+                            </div>
+                            <div class="form-group">
+                                <div class="label-row">
+                                    <label class="form-label" for="fbSrcPath">Ruta o patrón</label>
+                                    <button type="button" class="link-btn" onclick="fbInsertDateVar()" title="Inserta la fecha de hoy menos N días (YYYYMMDD)">
+                                        <svg class="icon icon-xs"><use href="#i-calendar"/></svg>{fecha_hoy-30}
+                                    </button>
+                                </div>
+                                <input type="text" id="fbSrcPath" class="form-control mono" placeholder="/home/usuario/recordings/{fecha_hoy-30}" autocomplete="off" oninput="fbUpdateDatePanel()">
+                                <span class="form-hint">Admite comodines <code>*</code> <code>?</code> <code>[ ]</code> y la variable <code>{fecha_hoy-N}</code>: hoy menos N días en formato YYYYMMDD (con guiones: <code>{fecha_hoy-30:YYYY-MM-DD}</code>).</span>
+                            </div>
+                            <div id="fbDatePanel" class="date-panel" hidden>
+                                <div class="date-panel-row" id="fbDateExplain"></div>
+                                <label class="inline-check">
+                                    <input type="checkbox" id="fbDateOlder" onchange="fbUpdateDatePanel()">
+                                    Incluir también fechas anteriores (recupera días que no se procesaron)
+                                </label>
+                                <div class="date-resolved">Hoy se procesa: <code id="fbDateResolved"></code></div>
+                            </div>
+                        </div>
+                        <div class="fb-arrow"><svg class="icon icon-lg"><use href="#i-arrow-right"/></svg></div>
+                        <div class="fb-endpoint">
+                            <div class="fb-endpoint-title"><span class="step">2</span>Destino</div>
+                            <div class="form-group">
+                                <label class="form-label" for="fbDstHost">Host</label>
+                                <select id="fbDstHost" class="form-control fb-host-select"></select>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="fbDstPath">Carpeta destino</label>
+                                <input type="text" id="fbDstPath" class="form-control mono" placeholder="/mnt/respaldo" autocomplete="off">
+                                <span class="form-hint">Se crea si no existe. Cada elemento se guarda dentro con su mismo nombre.</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label">Modo</label>
+                        <div class="choice-group">
+                            <label class="choice">
+                                <input type="radio" name="fbMode" value="copy" checked>
+                                <div><strong>Copiar</strong><span>Mantiene los originales. Solo transfiere archivos nuevos o modificados.</span></div>
+                            </label>
+                            <label class="choice">
+                                <input type="radio" name="fbMode" value="move">
+                                <div><strong>Mover</strong><span>Elimina del origen cada archivo después de copiarlo y verificar su tamaño.</span></div>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label class="form-label">Programación</label>
+                            <label class="switch-row" for="fbSchedEnabled">
+                                <input type="checkbox" id="fbSchedEnabled">
+                                <span>Ejecutar todos los días a las</span>
+                                <input type="time" id="fbSchedTime" class="form-control form-control--inline" value="02:00">
+                            </label>
+                            <span class="form-hint">Sin marcar, la tarea solo se ejecuta manualmente.</span>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="fbMinAge">Antigüedad mínima</label>
+                            <div class="input-suffix">
+                                <input type="number" id="fbMinAge" class="form-control" min="0" max="8760" step="1" value="0">
+                                <span>horas</span>
+                            </div>
+                            <span class="form-hint">Omite elementos modificados recientemente (0 = todos). Útil si aún se están escribiendo.</span>
+                        </div>
+                    </div>
+
+                    <div class="fb-preview-head">
+                        <button id="fbEditPreviewBtn" class="btn btn-secondary btn-sm" type="button" onclick="fbPreviewEditor()">
+                            <svg class="icon"><use href="#i-search"/></svg><span>Previsualizar origen</span>
+                        </button>
+                        <span id="fbEditPreviewInfo" class="list-summary"></span>
+                    </div>
+                    <div id="fbEditPreview" class="list-box" hidden></div>
+                </div>
+
+                <!-- Vista: ejecutar ahora -->
+                <div id="fbViewRun" class="fb-view" hidden>
+                    <div id="fbRunInfo" class="info-panel" style="margin-bottom:16px;"></div>
+                    <div class="list-head">
+                        <strong id="fbRunTitle">Elementos encontrados</strong>
+                        <label class="inline-check"><input type="checkbox" id="fbRunSelectAll"> Seleccionar todos</label>
+                    </div>
+                    <div id="fbRunList" class="list-box"></div>
+                    <span class="form-hint" id="fbRunHint"></span>
+                </div>
+
+                <!-- Vista: hosts -->
+                <div id="fbViewHosts" class="fb-view" hidden>
+                    <div class="fb-toolbar">
+                        <span class="muted">Los hosts remotos se acceden por SSH/SFTP con usuario y contraseña.</span>
+                        <button class="btn btn-primary btn-sm" type="button" onclick="fbNewHost()">
+                            <svg class="icon"><use href="#i-plus"/></svg><span>Agregar host</span>
+                        </button>
+                    </div>
+                    <div id="fbHostList" class="fb-list"></div>
+                </div>
+
+                <!-- Vista: editor de host -->
+                <div id="fbViewHostEdit" class="fb-view" hidden>
+                    <input type="hidden" id="fbHostId">
+                    <div class="form-group">
+                        <label class="form-label" for="fbHostName">Nombre</label>
+                        <input type="text" id="fbHostName" class="form-control" placeholder="Ej: NAS oficina" autocomplete="off" maxlength="60">
+                    </div>
+                    <div class="form-row form-row--host form-group">
+                        <div>
+                            <label class="form-label" for="fbHostAddr">Host / IP</label>
+                            <input type="text" id="fbHostAddr" class="form-control" placeholder="192.168.1.50" autocomplete="off">
+                        </div>
+                        <div>
+                            <label class="form-label" for="fbHostPort">Puerto SSH</label>
+                            <input type="number" id="fbHostPort" class="form-control" value="22" min="1" max="65535">
+                        </div>
+                    </div>
+                    <div class="form-row form-group">
+                        <div>
+                            <label class="form-label" for="fbHostUser">Usuario</label>
+                            <input type="text" id="fbHostUser" class="form-control" autocomplete="off">
+                        </div>
+                        <div>
+                            <label class="form-label" for="fbHostPass">Contraseña</label>
+                            <input type="password" id="fbHostPass" class="form-control" autocomplete="new-password" placeholder="••••••">
+                        </div>
+                    </div>
+                    <span id="fbHostPassHint" class="form-hint" hidden>Hay una contraseña guardada. Déjala vacía para mantenerla o escribe una nueva para reemplazarla.</span>
+                    <div id="fbHostTestResult" class="callout" style="margin:16px 0 0;" hidden></div>
+                </div>
+            </div>
+
+            <div class="modal-footer" id="fbFooter"></div>
+        </div>
+    </div>
+
+    <!-- ============ Modal: Historial y logs ============ -->
+    <div id="historyModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="historyModalTitle">
+        <div class="modal-dialog modal-dialog--xxl">
+            <div class="modal-header">
+                <div class="modal-icon modal-icon--info"><svg class="icon"><use href="#i-list"/></svg></div>
+                <div class="modal-heading">
+                    <h2 id="historyModalTitle">Historial de respaldos</h2>
+                    <p>Cada ejecución de bases de datos y de archivos, con su resultado y su log completo.</p>
+                </div>
+                <button class="icon-btn modal-close" type="button" onclick="closeHistoryModal()" aria-label="Cerrar">
+                    <svg class="icon"><use href="#i-x"/></svg>
+                </button>
+            </div>
+
+            <div class="tabs" role="tablist">
+                <button class="tab is-active" type="button" role="tab" data-hv-tab="runs">
+                    <svg class="icon"><use href="#i-calendar"/></svg>Ejecuciones <span class="tab-count" id="hvTotal">0</span>
+                </button>
+                <button class="tab" type="button" role="tab" data-hv-tab="system">
+                    <svg class="icon"><use href="#i-terminal"/></svg>Logs del sistema
+                </button>
+            </div>
+
+            <div class="modal-body">
+                <!-- Ejecuciones -->
+                <div id="hvRuns">
+                    <div class="hv-filters">
+                        <div class="segmented" role="group" aria-label="Tipo">
+                            <button type="button" class="is-active" data-hv-kind="">Todo</button>
+                            <button type="button" data-hv-kind="db">Bases de datos</button>
+                            <button type="button" data-hv-kind="files">Archivos</button>
+                        </div>
+                        <select id="hvStatus" class="form-control hv-select" aria-label="Estado">
+                            <option value="">Todos los estados</option>
+                            <option value="problems">Con problemas</option>
+                            <option value="success">Exitosos</option>
+                            <option value="partial">Parciales</option>
+                            <option value="error">Fallidos</option>
+                            <option value="cancelled">Cancelados</option>
+                        </select>
+                        <div class="hv-search">
+                            <svg class="icon"><use href="#i-search"/></svg>
+                            <input type="search" id="hvSearch" class="form-control" placeholder="Buscar base, tarea o error…" autocomplete="off">
+                        </div>
+                    </div>
+                    <div class="hv-layout">
+                        <div class="hv-list-wrap">
+                            <div id="hvList" class="hv-list"></div>
+                            <button id="hvMore" class="btn btn-secondary btn-sm btn-block" type="button" onclick="hvLoadMore()" hidden>Cargar más</button>
+                        </div>
+                        <div id="hvDetail" class="hv-detail"></div>
+                    </div>
+                </div>
+
+                <!-- Logs del sistema -->
+                <div id="hvSystem" hidden>
+                    <div class="hv-filters">
+                        <select id="hvSysFile" class="form-control hv-select" aria-label="Archivo de log">
+                            <option value="backup_mysql.log">backup_mysql.log · respaldos de BD</option>
+                            <option value="scheduler.log">scheduler.log · programador</option>
+                            <option value="flask.log">flask.log · monitor web</option>
+                        </select>
+                        <select id="hvSysLines" class="form-control hv-select hv-select--sm" aria-label="Líneas">
+                            <option value="200">Últimas 200</option>
+                            <option value="500" selected>Últimas 500</option>
+                            <option value="2000">Últimas 2000</option>
+                            <option value="5000">Últimas 5000</option>
+                        </select>
+                        <div class="hv-search">
+                            <svg class="icon"><use href="#i-search"/></svg>
+                            <input type="search" id="hvSysFilter" class="form-control" placeholder="Filtrar líneas…" autocomplete="off">
+                        </div>
+                        <label class="inline-check"><input type="checkbox" id="hvSysErrors"> Solo errores y avisos</label>
+                        <button id="hvSysRefresh" class="btn btn-secondary btn-sm" type="button" onclick="hvLoadSystemLog()">
+                            <svg class="icon"><use href="#i-refresh"/></svg><span>Recargar</span>
+                        </button>
+                    </div>
+                    <div class="hv-sys-meta" id="hvSysMeta"></div>
+                    <div id="hvSysLog" class="terminal terminal--tall"></div>
+                </div>
+            </div>
+
+            <div class="modal-footer">
+                <button class="btn btn-secondary" type="button" onclick="closeHistoryModal()">Cerrar</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============ Diálogo de confirmación ============ -->
+    <div id="confirmModal" class="modal modal--confirm" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle">
+        <div class="modal-dialog modal-dialog--sm">
+            <div class="confirm-body">
+                <div id="confirmIcon" class="modal-icon modal-icon--danger"><svg class="icon"><use href="#i-alert"/></svg></div>
+                <div style="min-width:0;flex:1;">
+                    <h3 id="confirmTitle">¿Confirmar acción?</h3>
+                    <div id="confirmMessage" class="confirm-message"></div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button id="confirmCancel" class="btn btn-secondary" type="button">Cancelar</button>
+                <button id="confirmOk" class="btn btn-danger" type="button">Confirmar</button>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

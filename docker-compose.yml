@@ -1,23 +1,43 @@
-version: '3.8'
 
 services:
   mysql-backup:
-    image: 96552333aa/cron-mysql-cloud:latest
+    image: 96552333aa/cron-mysql-cloud:v4
     container_name: mysql-backup
-    restart: unless-stopped
+    restart: always
     
     # Variables de entorno (opcional, si decides modificar el script para usarlas)
     environment:
       - TZ=America/Santiago
-      - DB_HOST=35.209.63.29
+      - DB_HOST=34.176.99.217
       - DB_PORT=9090
       - DB_USER=root
       - DB_PASSWORD=sasa
       - RETENTION_DAYS=180
+      - WEB_LOGIN_ENABLED=${WEB_LOGIN_ENABLED:-}
+      - WEB_LOGIN_USERNAME=${WEB_LOGIN_USERNAME:-}
+      - WEB_LOGIN_PASSWORD=${WEB_LOGIN_PASSWORD:-}
+      - WEB_SECRET_KEY=${WEB_SECRET_KEY:-}
+      - PYTHONUNBUFFERED=1       # Forzar salida sin buffer -> logs en tiempo real
+    
+    # Configuración de logging de Docker
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+        tag: "mysql-backup"
     
     # Volumen para persistir los backups
     volumes:
       - ./backups:/app/backups
+      - ./logs:/app/logs_host     # carpeta opcional para acceder a logs desde el host
+      - ./data:/app/data          # tareas y hosts del backup de archivos (persistente)
+      - /home/pablo/recordings:/home/pablo/recordings  # grabaciones origen (solo lectura necesaria)
+      - /mnt/recordings:/mnt/recordings                  # destino donde se mueven las grabaciones
+      # NOTA: Usa start.sh para iniciar el contenedor. Ese script garantiza que los
+      # directorios de arriba existan en el host (aunque sean vacíos) antes de llamar
+      # a docker-compose, evitando el error "no such file or directory" cuando la
+      # unidad de red no está disponible.
     
     # Exponer puerto Flask para monitoreo web
     ports:

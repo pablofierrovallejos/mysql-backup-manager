@@ -1,0 +1,26 @@
+[Unit]
+Description=MySQL Backup Docker Container
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/home/pablo/cron-mysql-cloud
+
+# Garantiza que los directorios de montaje existan aunque la red no esté disponible
+ExecStartPre=/bin/bash -c "mkdir -p /home/pablo/recordings /mnt/recordings"
+
+# Inicia el contenedor
+ExecStart=/usr/bin/docker-compose up -d
+
+# Detiene el contenedor
+ExecStop=/usr/bin/docker-compose down
+
+# Si falla, reintentar
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
